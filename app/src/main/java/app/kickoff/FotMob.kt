@@ -121,8 +121,13 @@ object FotMob {
         val coach: String,
         val out: List<Absence>,
     )
-    data class Lineups(val home: Side, val away: Side) {
-        val announced get() = home.starters.isNotEmpty() || away.starters.isNotEmpty()
+    /**
+     * [predicted]: FotMob's guess before the teams announce theirs (its lineupType "predicted"), which
+     * can differ from the real lineups; [announced] is only ever the official ones.
+     */
+    data class Lineups(val home: Side, val away: Side, val predicted: Boolean = false) {
+        val hasPlayers get() = home.starters.isNotEmpty() || away.starters.isNotEmpty()
+        val announced get() = !predicted && hasPlayers
         val anyOut get() = home.out.isNotEmpty() || away.out.isNotEmpty()
     }
 
@@ -330,7 +335,8 @@ object FotMob {
             return Side(t.str("name").orEmpty(), t.str("formation").orEmpty(), players(t["starters"]), players(t["subs"]),
                 t["coach"].obj.str("name").orEmpty(), out)
         }
-        return Lineups(side("homeTeam"), side("awayTeam")).takeIf { it.announced || it.anyOut }
+        return Lineups(side("homeTeam"), side("awayTeam"), predicted = lu.str("lineupType") == "predicted")
+            .takeIf { it.hasPlayers || it.anyOut }
     }
 
     /**

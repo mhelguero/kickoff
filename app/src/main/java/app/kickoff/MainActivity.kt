@@ -1375,8 +1375,12 @@ private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> U
     if (m.state != "pre" && d.goals.isNotEmpty()) GoalsCard(d.goals)
     val l = d.lineups ?: return
     HorizontalDivider()
-    if (l.announced) {
-        Text("Lineups", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    // Official lineups; before kickoff, FotMob's predicted ones, labeled as such (they can differ).
+    val predicted = l.predicted && l.hasPlayers && m.state == "pre"
+    if (l.announced || predicted) {
+        Text(if (predicted) "Predicted lineups" else "Lineups", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        if (predicted) Text("FotMob's prediction. The official lineups come about an hour before kickoff, with an alert.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         // The game's best rating (both teams, subs too) is the one shown in blue.
         val best = listOf(l.home, l.away).flatMap { it.starters + it.bench }.mapNotNull { it.rating }.maxOrNull()
         // Goals (own goals aside) and assists per player, for the ball and boot icons.
@@ -1765,28 +1769,40 @@ private fun LineupCard(side: FotMob.Side, best: Double?, tally: Tally, onPlayer:
                 Spacer(Modifier.height(4.dp))
                 Text("Coach: ${side.coach}", style = MaterialTheme.typography.bodySmall)
             }
-            // Subs who came on, in the order they did (a late sub may have no rating), then the
-            // rest of the bench.
+            // The subs in two columns: those who came on first, in the order they did (a late sub may
+            // have no rating), with when and for whom; then the rest of the bench, dimmed.
             val cameOn = side.bench.filter { it.cameOn != null || it.rating != null }.sortedBy { it.cameOn ?: Int.MAX_VALUE }
-            cameOn.forEach { p ->
-                Row(Modifier.clickable(enabled = p.id.isNotBlank()) { onPlayer(p) }, verticalAlignment = Alignment.CenterVertically) {
-                    Text(p.number, modifier = Modifier.width(32.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(Modifier.weight(1f).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        // "(sub 67' for Bernardo Silva)": when they came on, and who for.
-                        Text("${p.name} (sub${p.cameOn?.let { " $it'" }.orEmpty()}${p.replaced.ifBlank { null }?.let { " for $it" }.orEmpty()})",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f, fill = false))
-                        Spacer(Modifier.width(4.dp))
-                        GoalIcons(p, tally, MaterialTheme.colorScheme.onSurfaceVariant)
+            val subs = cameOn + side.bench.filter { it !in cameOn }
+            if (subs.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text("Subs", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                subs.chunked(2).forEach { pair ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        pair.forEach { p -> SubCell(p, p in cameOn, best, tally, Modifier.weight(1f)) { onPlayer(p) } }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
-                    p.rating?.let { RatingBadge(it, best) }
                 }
             }
-            val unused = side.bench.filter { it !in cameOn }
-            if (unused.isNotEmpty()) {
-                Text("Bench: " + unused.joinToString(", ") { it.name }, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+        }
+    }
+}
+
+/** One sub in the two-column list: number, name, goal and assist icons, rating; when they came on and for whom. */
+@Composable
+private fun SubCell(p: FotMob.Player, played: Boolean, best: Double?, tally: Tally, modifier: Modifier, onClick: () -> Unit) {
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = p.id.isNotBlank(), onClick = onClick).padding(vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(p.number, modifier = Modifier.width(24.dp), color = dim, style = MaterialTheme.typography.bodySmall)
+            Text(p.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                color = if (played) LocalContentColor.current else dim, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            GoalIcons(p, tally, dim)
+            p.rating?.let { Spacer(Modifier.width(4.dp)); RatingBadge(it, best) }
+        }
+        // "▲ 67' for Bernardo Silva"
+        if (played) p.cameOn?.let { min ->
+            Text("▲ $min'" + p.replaced.ifBlank { null }?.let { " for $it" }.orEmpty(), color = Color(0xFF2E9E4F),
+                style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 24.dp), maxLines = 2)
         }
     }
 }
