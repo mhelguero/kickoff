@@ -1221,15 +1221,16 @@ private fun TeamsLine(m: Match, crests: Boolean = false) {
         if (crests) SmallCrest(m.homeId, Modifier.padding(end = 8.dp), size = 28.dp)
         TeamName(m.home, style, TextAlign.Start, Modifier.weight(1f))
         Text(middle, style = style, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
-            modifier = Modifier.padding(horizontal = 10.dp).widthIn(min = 56.dp))
+            modifier = Modifier.padding(horizontal = 6.dp).widthIn(min = 44.dp))
         TeamName(m.away, style, TextAlign.End, Modifier.weight(1f))
         if (crests) SmallCrest(m.awayId, Modifier.padding(start = 8.dp), size = 28.dp)
     }
 }
 
 /**
- * A team's name, wrapping between words only: if its longest word ("Earthquakes") doesn't fit the
- * space, the text gets smaller until it does, rather than leaving a letter or two on a line of their own.
+ * A team's name: on one line when a slightly smaller size lets it ("United States"); otherwise
+ * wrapping between words only, and if its longest word ("Earthquakes") doesn't fit the space, smaller
+ * until it does, rather than leaving a letter or two on a line of their own.
  */
 @Composable
 private fun TeamName(name: String, style: TextStyle, align: TextAlign, modifier: Modifier, bold: Boolean = true) {
@@ -1239,12 +1240,17 @@ private fun TeamName(name: String, style: TextStyle, align: TextAlign, modifier:
         val width = constraints.maxWidth
         val weight = if (bold) FontWeight.Bold else FontWeight.Normal
         val fitted = remember(name, width, style, bold) {
-            var size = style.fontSize
-            while (size.value > 9f &&
-                measurer.measure(longest, style.copy(fontSize = size, fontWeight = weight), softWrap = false).size.width > width) {
-                size = (size.value - 1f).sp
-            }
-            style.copy(fontSize = size, lineHeight = size * 1.15f)
+            fun fits(text: String, size: Float) =
+                measurer.measure(text, style.copy(fontSize = size.sp, fontWeight = weight), softWrap = false).size.width <= width
+            // On one line if a slightly smaller size (down to 80%) does it ("United States").
+            val full = style.fontSize.value
+            var one = full
+            while (one > full * 0.8f && !fits(name, one)) one -= 0.5f
+            if (fits(name, one)) return@remember style.copy(fontSize = one.sp, lineHeight = one.sp * 1.15f)
+            // Else wrapped between words, smaller only if the longest word doesn't fit a line.
+            var size = full
+            while (size > 9f && !fits(longest, size)) size -= 1f
+            style.copy(fontSize = size.sp, lineHeight = size.sp * 1.15f)
         }
         Text(name, style = fitted, fontWeight = weight, textAlign = align, modifier = Modifier.fillMaxWidth())
     }
