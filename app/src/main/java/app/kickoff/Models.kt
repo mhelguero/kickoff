@@ -112,6 +112,14 @@ data class AppState(
     val lastRefresh: Long = 0,
 )
 
+/**
+ * The team's name as shown: ESPN names a country's men's and women's teams the same ("United
+ * States"), telling them apart only by the description it gives in search ("Women's soccer team"),
+ * which is stored as [Team.league]; women's teams get "Women" added ("United States U17 Women").
+ */
+val Team.label: String
+    get() = if (league.equals("Women's soccer team", ignoreCase = true) && "women" !in name.lowercase()) "$name Women" else name
+
 /** What's followed (teams' ids, leagues' keys): a change means a refresh. */
 fun AppState.followKeys() = teams.map { it.id } + leagues.map { it.key }
 

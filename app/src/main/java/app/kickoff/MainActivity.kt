@@ -536,7 +536,7 @@ private fun HomeScreen(
                             InputChip(
                                 selected = false,
                                 onClick = {},
-                                label = { Text(team.name) },
+                                label = { Text(team.label) },
                                 trailingIcon = {
                                     Icon(Icons.Default.Close, "Remove", Modifier.size(18.dp).clickable { removing = team })
                                 },
@@ -581,7 +581,7 @@ private fun HomeScreen(
                                 // Tapping the selected team again shows all teams.
                                 FilterChip(selected = only == team.id,
                                     onClick = { newsTeam = if (only == team.id) null else team.id },
-                                    label = { Text(team.name) })
+                                    label = { Text(team.label) })
                             }
                             state.leagues.forEach { league ->
                                 FilterChip(selected = only == league.key,
@@ -672,7 +672,7 @@ private fun HomeScreen(
     removing?.let { team ->
         AlertDialog(
             onDismissRequest = { removing = null },
-            title = { Text("Stop following ${team.name}?") },
+            title = { Text("Stop following ${team.label}?") },
             text = { Text("You won't get alerts for its games anymore.") },
             confirmButton = {
                 TextButton(onClick = {
@@ -1889,7 +1889,7 @@ private fun TeamSearchDialog(onDismiss: () -> Unit) {
                         Store.update { s -> if (s.leagues.any { it.slug == l.slug }) s else s.copy(leagues = s.leagues + l) }
                     }
                 } else teams.forEach { t ->
-                    Result(t.name, t.league, t.id in followedTeams) {
+                    Result(t.label, t.league, t.id in followedTeams) {
                         Store.update { s -> if (s.teams.any { it.id == t.id }) s else s.copy(teams = s.teams + t) }
                     }
                 }
