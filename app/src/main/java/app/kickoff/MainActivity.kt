@@ -293,8 +293,8 @@ private fun Root(openMatch: String?, onOpenMatch: (String?) -> Unit, needsSetup:
     // Knockout games the app doesn't track (no followed team or league), opened from a bracket.
     val extra = remember { mutableStateMapOf<String, Match>() }
     fun openGame(g: Match) {
-        // The app's own copy when it tracks the game (channels, live score), else FotMob's.
-        val id = state.matches.values.firstOrNull { it.fotmobId == g.fotmobId }?.id ?: g.id.also { extra[it] = g }
+        // The app's own copy when it tracks the game (channels, live score), else the bracket's.
+        val id = g.id.takeIf { it in state.matches } ?: g.id.also { extra[it] = g }
         if (id == openMatch) return
         openMatch?.let { history = history + it }
         onOpenMatch(id)
@@ -1317,29 +1317,19 @@ private fun MatchScreen(m: Match, onBack: () -> Unit, onOpenGame: (Match) -> Uni
 private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> Unit) {
     // The game as it is now (live polling updates it), for the refresh loop below.
     val current by rememberUpdatedState(m)
-    val details by produceState<FotMob.Details?>(null, m.id, m.fotmobId) {
-        // Games found only through ESPN's results (e.g. last week's) don't know their FotMob id yet:
-        // it's the game of a followed team's FotMob fixtures that kicks off within 3 hours.
-        val fid = m.fotmobId.ifBlank {
-            withContext(Dispatchers.IO) {
-                Store.state.value.teams.filter { it.id in m.teamIds && it.fotmobId.isNotBlank() }.firstNotNullOfOrNull { t ->
-                    runCatching { FotMob.fixtures(t.fotmobId) }.getOrNull()
-                        ?.firstOrNull { kotlin.math.abs(it.startMillis - m.dateMillis) <= 3 * 60 * 60 * 1000L }?.id
-                }
-                    // A followed league's game: the same game among the league's on FotMob.
-                    ?: Store.state.value.leagues.firstOrNull { it.slug == m.leagueSlug && it.fotmobId.isNotBlank() }?.let { l ->
-                        runCatching { FotMob.leagueFixtures(l.fotmobId) }.getOrNull()?.let { FotMob.sameGame(it, m)?.id }
-                    }
-            }.orEmpty()
-        }
-        if (fid.isBlank()) return@produceState
-        // Live: every minute, for new goals, subs and ratings. Close to kickoff: every 2 minutes
-        // until the lineups are in, then every 5 until it starts. Once it has ended, one last read.
+    // Whether the last read failed (no connection, ESPN down): said, instead of a blank page.
+    var failed by remember(m.id) { mutableStateOf(false) }
+    val details by produceState<FotMob.Details?>(null, m.id) {
+        // Live: every minute, for new goals and subs. Close to kickoff: every 2 minutes until the
+        // lineups are in, then every 5 until it starts. Once it has ended, one last read.
         while (true) {
-            withContext(Dispatchers.IO) { runCatching { FotMob.details(fid) }.getOrNull() }?.let { value = it }
+            val read = withContext(Dispatchers.IO) { runCatching { EspnGame.details(m.id) } }
+            read.getOrNull()?.let { value = it }
+            failed = read.isFailure && value == null
             val g = current
             val soon = g.state == "pre" && System.currentTimeMillis() > g.dateMillis - 3 * 60 * 60 * 1000L
             delay(when {
+                read.isFailure && value == null -> 30 * 1000L
                 g.state == "in" -> 60 * 1000L
                 soon && value?.lineups?.announced != true -> 2 * 60 * 1000L
                 soon -> 5 * 60 * 1000L
@@ -1347,39 +1337,42 @@ private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> U
             })
         }
     }
-    // The league table (any game: upcoming, live or finished), loaded after the rest.
-    val table by produceState<List<FotMob.TableRow>>(emptyList(), details?.tableLeague) {
-        val d = details ?: return@produceState
-        if (d.tableLeague == null) return@produceState
-        value = withContext(Dispatchers.IO) { runCatching { FotMob.table(d.tableLeague, d.teamIds) }.getOrDefault(emptyList()) }
-    }
-    // The competition's knockout bracket, if it has one with known teams (any game in it).
-    val knockout by produceState<List<FotMob.Round>>(emptyList(), details?.leagueId) {
-        val league = details?.leagueId ?: return@produceState
-        value = withContext(Dispatchers.IO) { runCatching { FotMob.knockout(league) }.getOrDefault(emptyList()) }
+    // The league table comes with the game; the competition's knockout bracket so far (up to this
+    // game), if it has knockout rounds, is loaded after.
+    val table = details?.table.orEmpty()
+    val slug = m.leagueSlug.ifBlank { details?.leagueId.orEmpty() }
+    var knockoutLoaded by remember(m.id) { mutableStateOf(false) }
+    val knockout by produceState<List<FotMob.Round>>(emptyList(), slug, standings) {
+        if (!standings || slug.isBlank()) return@produceState
+        value = withContext(Dispatchers.IO) { runCatching { EspnGame.knockout(slug, m.dateMillis) }.getOrDefault(emptyList()) }
+        knockoutLoaded = true
     }
     val d = details
     if (d == null) {
-        if (standings) Hint("No standings for this game.")
+        Hint(if (failed) "Couldn't load this game's details. Trying again…" else "Loading…")
         return
     }
     // The two teams' colors, for their rows in the table and bracket: a followed team's own card
-    // color, else FotMob's color for the team.
+    // color, else ESPN's color for the team.
     val teams = Store.state.value.teams
-    val rowColors = d.colors.mapValues { (fid, hex) ->
-        teams.firstOrNull { it.fotmobId == fid }?.let { colorOf(it) }
+    val rowColors = d.colors.mapValues { (tid, hex) ->
+        teams.firstOrNull { it.id == tid }?.let { colorOf(it) }
             ?: runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrNull()
     }.filterValues { it != null }.mapValues { it.value!! }
     // The Standings tab: the table, then the knockout bracket (its games open their pages).
     if (standings) {
         if (table.isNotEmpty()) TableCard(table, rowColors)
-        if (knockout.isNotEmpty()) KnockoutCard(knockout, rowColors) { g -> onOpenGame(g.asMatch(m.league)) }
-        if (table.isEmpty() && knockout.isEmpty()) Hint(if (d.tableLeague == null && d.leagueId == null) "No standings for this competition." else "Loading standings…")
+        if (knockout.isNotEmpty()) KnockoutCard(knockout, rowColors) { g -> onOpenGame(g.asMatch(m.league, slug)) }
+        if (table.isEmpty() && knockout.isEmpty()) Hint(if (knockoutLoaded || slug.isBlank()) "No standings for this competition." else "Loading standings…")
         return
     }
     // Live and finished games: the goals so far.
     if (m.state != "pre" && d.goals.isNotEmpty()) GoalsCard(d.goals)
-    val l = d.lineups ?: return
+    val l = d.lineups
+    if (l == null) {
+        if (m.state == "pre") Hint("Lineups are announced about an hour before kickoff.")
+        return
+    }
     HorizontalDivider()
     // Official lineups; before kickoff, FotMob's predicted ones, labeled as such (they can differ).
     val predicted = l.predicted && l.hasPlayers && m.state == "pre"
@@ -1425,14 +1418,11 @@ private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> U
     }
 }
 
-/**
- * A knockout game as a game the app can show (for its page), when it isn't one the app tracks:
- * FotMob's teams, score and time; its id marks it as FotMob's.
- */
-private fun FotMob.TieGame.asMatch(league: String) = Match(
-    id = "fotmob:$id", dateMillis = startMillis, home = home, away = away,
-    homeScore = homeScore, awayScore = awayScore, league = league,
-    state = when { finished -> "post"; started -> "in"; else -> "pre" }, completed = finished, fotmobId = id,
+/** A knockout game (ESPN's) as a game the app can show, when it isn't one the app tracks. */
+private fun FotMob.TieGame.asMatch(league: String, leagueSlug: String) = Match(
+    id = id, dateMillis = startMillis, home = home, away = away,
+    homeScore = homeScore, awayScore = awayScore, league = league, leagueSlug = leagueSlug,
+    state = when { finished -> "post"; started -> "in"; else -> "pre" }, completed = finished,
 )
 
 /** The goals in order: home team's on the left, away team's on the right, with assists. */
@@ -1703,7 +1693,7 @@ private fun KnockoutCard(rounds: List<FotMob.Round>, colors: Map<String, Color>,
                 round.ties.forEach { t ->
                     // A tie with one of the game's teams is filled with that team's color (the followed
                     // team's when both are in it).
-                    val followed = Store.state.value.teams.map { it.fotmobId }
+                    val followed = Store.state.value.teams.map { it.id }
                     val inTie = listOf(t.homeId, t.awayId).filter { it in colors }
                     val fill = (inTie.firstOrNull { it in followed } ?: inTie.firstOrNull())?.let { colors[it] }
                     val ink = if (fill != null) contentOn(fill) else LocalContentColor.current

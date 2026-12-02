@@ -74,7 +74,8 @@ object Streaming {
      */
     fun channels(match: Match): List<Channel> {
         fun list(country: String) = match.tv[country].orEmpty().map { shortName(it) }.distinct().map { Channel(it, country) }
-        val us = list(COUNTRY)
+        // ESPN's broadcasters for the game; FotMob's list (saved before it closed its data) when ESPN has none.
+        val us = match.broadcasts.map { shortName(it.name) }.distinct().map { Channel(it, COUNTRY) }.ifEmpty { list(COUNTRY) }
         return if (us.isEmpty() || BoliviaTv.isNationalGame(match)) us + list(BOLIVIA) else us
     }
 

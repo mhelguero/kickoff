@@ -120,122 +120,10 @@ object Tracker {
                 lastRefresh = now,
             )
         }
-        findChannels(now)
+        findNewsIds()
         findBolivianChannels(now)
         Store.state.value.matches.values.forEach { handleTransition(context, it) }
         scheduleNextWatch(context)
-    }
-
-    /**
-     * Every channel and streaming service showing each game in the USA, from FotMob.
-     * Re-checked while a game is within two days, since channels get added late. Failures keep
-     * what we had; the home screen shows how it went.
-     */
-    private fun findChannels(now: Long) {
-        var problem = ""
-        // Each step's error, named, so the status line shows where listings stop.
-        fun failed(step: String): (Throwable) -> Unit = { e ->
-            problem = "$step: ${e.message ?: e.javaClass.simpleName}".take(120)
-            Log.w(TAG, "FotMob $step", e)
-        }
-
-        val fixtures = mutableMapOf<String, List<FotMob.Fixture>>()   // ESPN team id to its FotMob games
-        for (team in Store.state.value.teams) {
-            // The team's ESPN games: a FotMob team is the right one if its games are at the same times.
-            val games = Store.state.value.matches.values.filter { team.id in it.teamIds }
-            fun lineUp(list: List<FotMob.Fixture>) = games.isEmpty() ||
-                games.any { m -> list.any { abs(it.startMillis - m.dateMillis) <= 3 * HOUR } }
-            if (team.fotmobId.isNotBlank()) {
-                val list = runCatching { FotMob.fixtures(team.fotmobId) }.onFailure(failed("games")).getOrNull() ?: continue
-                if (lineUp(list)) { fixtures[team.id] = list; continue }
-                Log.w(TAG, "FotMob team ${team.fotmobId} isn't ${team.name}: searching again")
-            }
-            // Search: the first candidate whose games line up (FotMob's names can differ from ESPN's).
-            // A women's team (ESPN says so, or it plays in women's competitions) is a different team on
-            // FotMob ("USA (W)"), and searches for it must skip the men's team of the same name.
-            val women = "women" in team.league.lowercase() || games.any { isWomen(it.leagueSlug) }
-            val candidates = runCatching { FotMob.findTeams(team.name, women) }.onFailure(failed("team search")).getOrNull() ?: continue
-            var picked: Pair<String, List<FotMob.Fixture>>? = null
-            for (id in candidates.take(4)) {
-                val list = runCatching { FotMob.fixtures(id) }.onFailure(failed("games")).getOrNull() ?: continue
-                if (lineUp(list)) { picked = id to list; break }
-            }
-            // Not found by name (e.g. ESPN's "United States" is FotMob's "USA"): find it through
-            // the opponent of one of its next games, whose search results include that game.
-            if (picked == null) {
-                val upcoming = games.filter { it.dateMillis > now - 3 * HOUR }.sortedBy { it.dateMillis }.take(2)
-                for (m in upcoming) {
-                    val opponent = if (m.home == team.name) m.away else m.home
-                    val byOpponent = runCatching { FotMob.teamsByOpponent(opponent, m.dateMillis, women) }
-                        .onFailure(failed("team search")).getOrDefault(emptyList())
-                    for (id in byOpponent.filter { it !in candidates.take(4) }) {
-                        val list = runCatching { FotMob.fixtures(id) }.onFailure(failed("games")).getOrNull() ?: continue
-                        if (lineUp(list)) { picked = id to list; break }
-                    }
-                    if (picked != null) break
-                }
-            }
-            // None found: forget a wrong pick, so the next refresh searches again.
-            val id = picked?.first ?: ""
-            if (id.isEmpty() && team.fotmobId.isBlank()) continue
-            picked?.let { fixtures[team.id] = it.second }
-            Store.update { s -> s.copy(teams = s.teams.map { if (it.id == team.id) it.copy(fotmobId = id) else it }) }
-        }
-        // Followed leagues: their games on FotMob, for the games of theirs no followed team plays in.
-        val leagueFixtures = mutableMapOf<String, List<FotMob.Fixture>>()   // ESPN league slug to its FotMob games
-        for (league in Store.state.value.leagues) {
-            val needed = Store.state.value.matches.values.any { m ->
-                m.leagueSlug == league.slug && m.state != "post" && m.dateMillis <= now + 14 * 24 * HOUR
-            }
-            if (!needed) continue
-            val games = Store.state.value.matches.values.filter { it.leagueSlug == league.slug }.sortedBy { abs(it.dateMillis - now) }
-            var id = league.fotmobId
-            if (id.isBlank()) {
-                id = runCatching { FotMob.findLeague(league.name, league.slug, games) }.onFailure(failed("league search")).getOrNull()
-                    ?: continue
-                val found = id
-                Store.update { s -> s.copy(leagues = s.leagues.map { if (it.slug == league.slug) it.copy(fotmobId = found) else it }) }
-            }
-            val list = runCatching { FotMob.leagueFixtures(id) }.onFailure(failed("league games")).getOrNull() ?: continue
-            // None of its games there: the wrong league was picked; forget it so the next refresh looks again.
-            if (games.isNotEmpty() && games.none { FotMob.sameGame(list, it) != null }) {
-                Log.w(TAG, "FotMob league $id isn't ${league.name}: searching again")
-                Store.update { s -> s.copy(leagues = s.leagues.map { if (it.slug == league.slug) it.copy(fotmobId = "") else it }) }
-                continue
-            }
-            leagueFixtures[league.slug] = list
-        }
-        val s0 = Store.state.value
-        val teamsFound = "${s0.teams.count { it.fotmobId.isNotBlank() }}/${s0.teams.size} teams"
-        // Refused outright (e.g. HTTP 403): don't send a request per game that will be refused too.
-        if (fixtures.isEmpty() && leagueFixtures.isEmpty() && problem.isNotEmpty()) {
-            Log.w(TAG, "FotMob: $teamsFound. Error: $problem")
-            return
-        }
-        val my = Streaming.COUNTRY
-        val found = mutableMapOf<String, Pair<String, List<String>>>()  // match id to (FotMob id, channels here)
-        for (m in s0.matches.values) {
-            if (m.state == "post" || m.dateMillis > now + 14 * 24 * HOUR) continue
-            // Channels already known: checked again only in the last two days (late additions). None
-            // known yet: checked every refresh, since they're often announced only days before.
-            if (!m.tv[my].isNullOrEmpty() && m.dateMillis > now + 2 * 24 * HOUR) continue
-            // Same team, kickoff within 3 hours: a team never plays twice that close together.
-            val fid = m.fotmobId.ifBlank { null } ?: s0.teams.filter { it.id in m.teamIds }
-                .flatMap { fixtures[it.id].orEmpty() }
-                .firstOrNull { abs(it.startMillis - m.dateMillis) <= 3 * HOUR }?.id
-                ?: leagueFixtures[m.leagueSlug]?.let { FotMob.sameGame(it, m) }?.id ?: continue
-            runCatching { FotMob.channels(fid, my) }.onSuccess { found[m.id] = fid to it }.onFailure(failed("channels"))
-        }
-        Log.i(TAG, "FotMob: $teamsFound, ${found.size} games checked, " +
-            "${found.values.count { it.second.isNotEmpty() }} with US channels" +
-            problem.ifBlank { null }?.let { ". Error: $it" }.orEmpty())
-        Store.update { s ->
-            val matches = s.matches.mapValues { (id, m) ->
-                // An empty list is kept too: it records that this country was checked.
-                found[id]?.let { (fid, list) -> m.copy(fotmobId = fid, tv = m.tv + (my to list)) } ?: m
-            }
-            s.copy(matches = matches)
-        }
     }
 
     /**
@@ -284,6 +172,20 @@ object Tracker {
     /** A women's competition by ESPN's code: "concacaf.womens.championship", "fifa.friendly.w", "usa.nwsl"... */
     private fun isWomen(slug: String) =
         slug.split('.').any { it == "w" || "women" in it || it in setOf("wchampions", "wwc", "nwsl") }
+
+    /**
+     * Each followed team's FotMob id, for its news (FotMob's news is still open; its games, channels
+     * and lineups aren't, and come from ESPN): the best match of FotMob's search for the team's name.
+     */
+    private fun findNewsIds() {
+        for (team in Store.state.value.teams.filter { it.fotmobId.isBlank() }) {
+            val women = "women" in team.league.lowercase() ||
+                Store.state.value.matches.values.any { team.id in it.teamIds && isWomen(it.leagueSlug) }
+            val id = runCatching { FotMob.findTeams(team.name, women).firstOrNull() }
+                .onFailure { Log.w(TAG, "FotMob team search ${team.name}", it) }.getOrNull() ?: continue
+            Store.update { s -> s.copy(teams = s.teams.map { if (it.id == team.id) it.copy(fotmobId = id) else it }) }
+        }
+    }
 
     /** Teams added from search (or saved before colors existed) get their card color here. */
     private fun fillTeamColors(teams: List<Team>) {
@@ -391,7 +293,7 @@ object Tracker {
         val t = now ?: System.currentTimeMillis()
         return s.matches.values.filter { m ->
             val alert = s.alerts[m.id]
-            m.state == "pre" && m.timeValid && m.fotmobId.isNotBlank() && alert?.lineups != true && alert?.muted != true &&
+            m.state == "pre" && m.timeValid && alert?.lineups != true && alert?.muted != true &&
                 t <= m.dateMillis + LINEUP_LATE_MS && (now == null || now >= m.dateMillis - LINEUP_LEAD_MS)
         }
     }
@@ -399,7 +301,7 @@ object Tracker {
     /** Checks FotMob for the lineups of games about to start; alerts once per game when they're out. */
     private fun checkLineups(context: Context, now: Long) {
         for (m in awaitingLineups(Store.state.value, now)) {
-            val lineups = runCatching { FotMob.lineups(m.fotmobId) }
+            val lineups = runCatching { EspnGame.lineups(m.id) }
                 .onFailure { Log.w(TAG, "lineups ${m.id} failed", it) }
                 .getOrNull()?.takeIf { it.announced } ?: continue
             // Decided inside the store lock, so two checks running at once alert only once.

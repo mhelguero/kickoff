@@ -101,8 +101,8 @@ object FotMob {
         val wentOff: Int? = null,   // for starters: the minute they were subbed off, if they were
         val replaced: String = "",  // for subs who came on: who they replaced
     ) {
-        /** FotMob's photo of the player. */
-        val photo get() = "https://images.fotmob.com/image_resources/playerimages/$id.png"
+        /** The player's photo (ESPN's; the app's player ids are ESPN's since FotMob closed its data). */
+        val photo get() = "https://a.espncdn.com/i/headshots/soccer/players/full/$id.png"
 
         /** The name on the pitch: the surname, unless that's short and the whole name is too ("Vinícius Júnior"). */
         val short get() = when {
@@ -153,7 +153,8 @@ object FotMob {
         val teamIds: List<String>,
         val leagueId: String?,                 // the competition (its parent for e.g. a group stage)
         val colors: Map<String, String>,       // FotMob team id -> team color ("#085098")
-        val playerStats: Map<String, PlayerStats> = emptyMap(),  // FotMob player id -> this game's stats
+        val playerStats: Map<String, PlayerStats> = emptyMap(),  // player id -> this game's stats
+        val table: List<TableRow> = emptyList(),  // the league table (ESPN gives it with the game)
     )
 
     /** One stat, ready to show: "Accurate passes", "16/17 (94%)". */
