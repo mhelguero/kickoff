@@ -30,16 +30,16 @@ object YouTube {
     val enabled get() = BuildConfig.YOUTUBE_API_KEY.isNotBlank()
 
     /** The best highlights video of [home] vs [away] uploaded after [kickoffMillis], or null. */
-    fun findHighlights(context: Context, home: String, away: String, kickoffMillis: Long): Video? {
+    fun findHighlights(context: Context, home: String, away: String, kickoffMillis: Long, women: Boolean = false): Video? {
         if (!enabled) return null
         // One search for English and Spanish titles ("|" is YouTube's OR): Bolivian and other
         // Latin American highlights are usually "resumen" or "goles".
-        val q = Uri.encode("$home vs $away highlights|resumen|goles")
+        val q = Uri.encode("${searchName(home, women)} vs ${searchName(away, women)} highlights|resumen|goles")
         val after = Instant.ofEpochMilli(kickoffMillis).toString()
         val root = get(context, "https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=10" +
             "&order=relevance&q=$q&publishedAfter=$after&key=${BuildConfig.YOUTUBE_API_KEY}")
-        val homeWords = words(home)
-        val awayWords = words(away)
+        val homeWords = words(home, women)
+        val awayWords = words(away, women)
         return (root as? JsonObject)?.get("items").arr.map { it.obj }.firstNotNullOfOrNull { item ->
             val id = item["id"].obj.str("videoId") ?: return@firstNotNullOfOrNull null
             val snippet = item["snippet"].obj
@@ -63,7 +63,9 @@ object YouTube {
      * daily allowance on a whole league. Each game (key to home, away, kickoff) gets the first video
      * uploaded after its kickoff whose title names both teams and is a highlights video.
      */
-    fun leagueHighlights(context: Context, competition: String, games: Map<String, Triple<String, String, Long>>): Map<String, Video> {
+    fun leagueHighlights(
+        context: Context, competition: String, games: Map<String, Triple<String, String, Long>>, women: Boolean = false,
+    ): Map<String, Video> {
         if (!enabled || games.isEmpty()) return emptyMap()
         val q = Uri.encode("$competition highlights")
         val after = Instant.ofEpochMilli(games.values.minOf { it.third }).toString()
@@ -72,8 +74,8 @@ object YouTube {
         val found = mutableMapOf<String, Video>()
         for ((key, game) in games) {
             val (home, away, kickoff) = game
-            val homeWords = words(home)
-            val awayWords = words(away)
+            val homeWords = words(home, women)
+            val awayWords = words(away, women)
             items.firstNotNullOfOrNull { item ->
                 val id = item["id"].obj.str("videoId") ?: return@firstNotNullOfOrNull null
                 val snippet = item["snippet"].obj
@@ -117,10 +119,16 @@ object YouTube {
      * Distinctive words of a team name ("Houston Dynamo FC" -> houston, dynamo). A name with none
      * that long (e.g. "ABB") keeps its short words instead, so the team can still be matched.
      */
-    private fun words(team: String): Set<String> {
+    private fun words(team: String, women: Boolean = false): Set<String> {
         val all = Regex("[a-z0-9]+").findAll(norm(team)).map { it.value }.filter { it !in GENERIC }.toSet()
-        return all.filter { it.length >= 4 }.toSet().ifEmpty { all.filter { it.length >= 2 }.toSet() }
+        val own = all.filter { it.length >= 4 }.toSet().ifEmpty { all.filter { it.length >= 2 }.toSet() }
+        // The US teams' videos usually say "USA" (the women's team's, "USWNT").
+        return if (norm(team).trim() == "united states") own + "usa" + (if (women) setOf("uswnt") else emptySet()) else own
     }
+
+    /** How a team is named in the search: the USA women's team as "USWNT", the way its videos are titled. */
+    private fun searchName(team: String, women: Boolean) =
+        if (women && norm(team).replace(Regex("\\s+"), " ").trim() == "united states") "USWNT" else team
 
     private fun norm(s: String) = Normalizer.normalize(s, Normalizer.Form.NFD).replace(Regex("""\p{Mn}+"""), "").lowercase()
 

@@ -61,7 +61,7 @@ object News {
     val missing: StateFlow<List<Missing>> get() = _missing
 
     /** Bumped when the YouTube search gets better, so games it missed before are searched again. */
-    const val SEARCH_VERSION = 2
+    const val SEARCH_VERSION = 3
 
     /** Reloads every team's news, newest first; a source that fails is left out. */
     suspend fun load(context: android.content.Context, teams: List<Team>) {
@@ -185,7 +185,7 @@ object News {
             val h = synchronized(highlightUrls) { highlightUrls[g.key] }
                 ?: g.fotmobId?.let { id -> runCatching { FotMob.highlights(id) }.getOrNull() }
                     ?.also { synchronized(highlightUrls) { highlightUrls[g.key] = it } }
-                ?: youtubeSearch(context, g, now)
+                ?: youtubeSearch(context, g, now, women = team.league.contains("women", ignoreCase = true))
             // Only the last week's games say why they have none: older ones would just fill the feed.
             if (h == null) {
                 if (g.startMillis < now - WEEK) return@mapNotNull null
@@ -207,14 +207,14 @@ object News {
      * hours for [SEARCH_DAYS] days while nothing is found. A game never searched (e.g. the app wasn't
      * used then) still gets one search. Results are saved, so restarts don't search again.
      */
-    private fun youtubeSearch(context: android.content.Context, g: Game, now: Long): FotMob.Highlight? {
+    private fun youtubeSearch(context: android.content.Context, g: Game, now: Long, women: Boolean = false): FotMob.Highlight? {
         if (!YouTube.enabled) return null
         val saved = Store.state.value.videoSearches[g.key]
         saved?.url?.let { return FotMob.Highlight(it, saved.image) }
         val current = saved != null && saved.version >= SEARCH_VERSION
         if (now < g.startMillis + 2 * HOUR) return null
         if (current && (now > g.startMillis + SEARCH_DAYS * 24 * HOUR || now - saved!!.checkedAt < 3 * HOUR)) return null
-        val video = runCatching { YouTube.findHighlights(context, g.home, g.away, g.startMillis) }
+        val video = runCatching { YouTube.findHighlights(context, g.home, g.away, g.startMillis, women) }
             .onFailure { Log.w("News", "YouTube ${g.home} vs ${g.away}", it) }
         // A failed request (no key yet, allowance used up) isn't saved, so it's tried again next time.
         synchronized(searchErrors) {
@@ -311,7 +311,8 @@ object News {
         val lastSearch = Store.state.value.videoSearches[l.key]?.checkedAt ?: 0L
         val searched = if (lacking.isNotEmpty() && now - lastSearch > 3 * HOUR) {
             val found = runCatching {
-                YouTube.leagueHighlights(context, l.name, lacking.associate { it.id to Triple(it.home, it.away, it.startMillis) })
+                YouTube.leagueHighlights(context, l.name, lacking.associate { it.id to Triple(it.home, it.away, it.startMillis) },
+                    women = l.slug.split('.').any { it == "w" || "women" in it || it in setOf("wchampions", "wwc", "nwsl") })
             }.onFailure { Log.w("News", "YouTube ${l.name}", it) }
             Store.update { s ->
                 val kept = s.videoSearches.filterValues { now - it.checkedAt < 28 * 24 * HOUR }
