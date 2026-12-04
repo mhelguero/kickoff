@@ -77,7 +77,9 @@ object News {
                 // Followed leagues: highlights of their games only (no news: that's for followed teams).
                 val leagueItems = leagues.map { l ->
                     async(Dispatchers.IO) {
-                        runCatching { leagueHighlights(context, l, highlightsSince) }
+                        val games = Store.state.value.matches.values.filter { it.leagueSlug == l.slug }
+                        val fotmobId = l.fotmobId.ifBlank { runCatching { FotMob.findLeague(l.name, l.slug, games) }.getOrNull().orEmpty() }
+                        runCatching { leagueHighlights(context, l, fotmobId, highlightsSince) }
                             .onFailure { Log.w("News", "highlights ${l.name}", it) }.getOrDefault(emptyList())
                     }
                 }
@@ -92,7 +94,7 @@ object News {
                         // competition) is the one kept.
                         runCatching { highlights(context, t, highlightsSince, missing) }.onFailure {
                             Log.w("News", "highlights ${t.name}", it)
-                            missing += Missing(t.id, t.name, "Couldn't get recent games (${it.message ?: it.javaClass.simpleName}).")
+                            missing += Missing(t.id, t.name, "Couldn't get recent games from FotMob (${it.message ?: it.javaClass.simpleName}).")
                         }.getOrDefault(emptyList()) +
                             items.filter { NewsFilter.keep(it.title, t.name, people, it.isVideo) }
                     }
@@ -109,19 +111,15 @@ object News {
         }
     }
 
-    private val squads = mutableMapOf<String, List<String>>()   // ESPN team id -> names, for this run of the app
+    private val squads = mutableMapOf<String, List<String>>()   // FotMob team id -> names, for this run of the app
 
-    /**
-     * The team's player and coach names (ESPN's roster, in the competition of its latest game); none if
-     * unknown (the filter then relies on transfer/news words).
-     */
+    /** The team's player and coach names; none if unknown (the filter then relies on transfer/news words). */
     private fun squad(team: Team): List<String> {
-        synchronized(squads) { squads[team.id] }?.let { return it }
-        val slug = Store.state.value.matches.values.filter { team.id in it.teamIds && it.leagueSlug.isNotBlank() }
-            .maxByOrNull { it.dateMillis }?.leagueSlug ?: return emptyList()
-        val names = runCatching { Espn.squad(team.id, slug) }.onFailure { Log.w("News", "squad ${team.name}", it) }
+        if (team.fotmobId.isBlank()) return emptyList()
+        synchronized(squads) { squads[team.fotmobId] }?.let { return it }
+        val names = runCatching { FotMob.squad(team.fotmobId) }.onFailure { Log.w("News", "squad ${team.name}", it) }
             .getOrNull() ?: return emptyList()
-        synchronized(squads) { squads[team.id] = names }
+        synchronized(squads) { squads[team.fotmobId] = names }
         return names
     }
 
@@ -241,7 +239,7 @@ object News {
         val saved = Store.state.value.videoSearches[g.key]
         val error = synchronized(searchErrors) { searchErrors[g.key] }
         return when {
-            !YouTube.enabled -> "This build has no YouTube key to search for highlights with."
+            !YouTube.enabled -> "No FotMob video, and this build has no YouTube key to search with."
             error != null -> "The YouTube search failed ($error). Tried again on the next refresh."
             now < g.startMillis + 2 * HOUR -> "Searching YouTube from ${at(g.startMillis + 2 * HOUR)}."
             saved == null -> "YouTube not searched yet."
@@ -294,20 +292,22 @@ object News {
 
     /**
      * A followed league's finished games since [since] that have highlights, as highlight cards (the
-     * competition named where an article's writer would be): YouTube's, found for all the league's
-     * games at once with one search. The search runs at most every 3 hours per league while games
-     * lack a video, and what it finds is saved.
+     * competition named where an article's writer would be): FotMob's video when it has one, else
+     * YouTube's, found for all the league's games at once with one search (FotMob has none for some
+     * competitions, e.g. the Champions League). The search runs at most every 3 hours per league
+     * while games lack a video, and what it finds is saved.
      */
-    private fun leagueHighlights(context: android.content.Context, l: League, since: Long): List<NewsItem> {
+    private fun leagueHighlights(context: android.content.Context, l: League, fotmobId: String, since: Long): List<NewsItem> {
+        if (fotmobId.isBlank()) return emptyList()
         val now = System.currentTimeMillis()
-        // The league's finished games (the app keeps the last two weeks' of a followed league's games).
-        val games = Store.state.value.matches.values
-            .filter { it.leagueSlug == l.slug && it.state == "post" && it.completed && it.dateMillis in since..now }
-            .map { m -> FotMob.Fixture(m.id, m.dateMillis, m.home, m.away, "${m.homeScore} - ${m.awayScore}", true) }
-        fun saved(id: String) = Store.state.value.videoSearches["espn-$id"]?.url?.let { FotMob.Highlight(it, Store.state.value.videoSearches["espn-$id"]?.image) }
-        val known = games.associate { g -> g.id to saved(g.id) }
+        val games = FotMob.leagueFixtures(fotmobId).filter { it.finished && it.startMillis in since..now }
+        fun saved(id: String) = Store.state.value.videoSearches["fm-$id"]?.url?.let { FotMob.Highlight(it, Store.state.value.videoSearches["fm-$id"]?.image) }
+        val fromFotmob = games.associate { g ->
+            g.id to (synchronized(highlightUrls) { highlightUrls[g.id] } ?: saved(g.id)
+                ?: runCatching { FotMob.highlights(g.id) }.getOrNull()?.also { synchronized(highlightUrls) { highlightUrls[g.id] = it } })
+        }
         // Games still without a video, an hour after they ended: one YouTube search for them all.
-        val lacking = games.filter { known[it.id] == null && now > it.startMillis + 2 * HOUR }
+        val lacking = games.filter { fromFotmob[it.id] == null && now > it.startMillis + 2 * HOUR }
         val lastSearch = Store.state.value.videoSearches[l.key]?.checkedAt ?: 0L
         val searched = if (lacking.isNotEmpty() && now - lastSearch > 3 * HOUR) {
             val found = runCatching {
@@ -319,12 +319,12 @@ object News {
                 // The league's last search (a failed one isn't counted, so it's tried again next time).
                 val league = if (found.isSuccess) mapOf(l.key to VideoSearch(null, null, now, SEARCH_VERSION)) else emptyMap()
                 s.copy(videoSearches = kept + league +
-                    found.getOrDefault(emptyMap()).map { (id, v) -> "espn-$id" to VideoSearch(v.url, v.image, now, SEARCH_VERSION) })
+                    found.getOrDefault(emptyMap()).map { (id, v) -> "fm-$id" to VideoSearch(v.url, v.image, now, SEARCH_VERSION) })
             }
             found.getOrDefault(emptyMap()).mapValues { FotMob.Highlight(it.value.url, it.value.image) }
         } else emptyMap()
         return games.mapNotNull { g ->
-            val h = known[g.id] ?: searched[g.id] ?: return@mapNotNull null
+            val h = fromFotmob[g.id] ?: searched[g.id] ?: return@mapNotNull null
             val site = android.net.Uri.parse(h.url).host.orEmpty().removePrefix("www.")
             val source = if ("youtube" in site || "youtu.be" in site) "YouTube" else site
             NewsItem("Highlights: ${g.home} ${g.score.replace(" - ", "–")} ${g.away}", source, g.startMillis + 2 * HOUR, h.url, l.key,

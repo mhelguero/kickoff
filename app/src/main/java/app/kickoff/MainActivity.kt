@@ -293,8 +293,8 @@ private fun Root(openMatch: String?, onOpenMatch: (String?) -> Unit, needsSetup:
     // Knockout games the app doesn't track (no followed team or league), opened from a bracket.
     val extra = remember { mutableStateMapOf<String, Match>() }
     fun openGame(g: Match) {
-        // The app's own copy when it tracks the game (channels, live score), else the bracket's.
-        val id = g.id.takeIf { it in state.matches } ?: g.id.also { extra[it] = g }
+        // The app's own copy when it tracks the game (channels, live score), else FotMob's.
+        val id = state.matches.values.firstOrNull { it.fotmobId == g.fotmobId }?.id ?: g.id.also { extra[it] = g }
         if (id == openMatch) return
         openMatch?.let { history = history + it }
         onOpenMatch(id)
@@ -1306,19 +1306,33 @@ private fun MatchScreen(m: Match, onBack: () -> Unit, onOpenGame: (Match) -> Uni
 private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> Unit) {
     // The game as it is now (live polling updates it), for the refresh loop below.
     val current by rememberUpdatedState(m)
-    // Whether the last read failed (no connection, ESPN down): said, instead of a blank page.
+    // Whether FotMob couldn't be read (it has been refusing apps since December 2026): said, not a blank page.
     var failed by remember(m.id) { mutableStateOf(false) }
-    val details by produceState<FotMob.Details?>(null, m.id) {
-        // Live: every minute, for new goals and subs. Close to kickoff: every 2 minutes until the
-        // lineups are in, then every 5 until it starts. Once it has ended, one last read.
+    val details by produceState<FotMob.Details?>(null, m.id, m.fotmobId) {
+        // Games found only through ESPN's results (e.g. last week's) don't know their FotMob id yet:
+        // it's the game of a followed team's FotMob fixtures that kicks off within 3 hours.
+        val fid = m.fotmobId.ifBlank {
+            withContext(Dispatchers.IO) {
+                Store.state.value.teams.filter { it.id in m.teamIds && it.fotmobId.isNotBlank() }.firstNotNullOfOrNull { t ->
+                    runCatching { FotMob.fixtures(t.fotmobId) }.getOrNull()
+                        ?.firstOrNull { kotlin.math.abs(it.startMillis - m.dateMillis) <= 3 * 60 * 60 * 1000L }?.id
+                }
+                    // A followed league's game: the same game among the league's on FotMob.
+                    ?: Store.state.value.leagues.firstOrNull { it.slug == m.leagueSlug && it.fotmobId.isNotBlank() }?.let { l ->
+                        runCatching { FotMob.leagueFixtures(l.fotmobId) }.getOrNull()?.let { FotMob.sameGame(it, m)?.id }
+                    }
+            }.orEmpty()
+        }
+        if (fid.isBlank()) { failed = true; return@produceState }
+        // Live: every minute, for new goals, subs and ratings. Close to kickoff: every 2 minutes
+        // until the lineups are in, then every 5 until it starts. Once it has ended, one last read.
         while (true) {
-            val read = withContext(Dispatchers.IO) { runCatching { EspnGame.details(m.id) } }
+            val read = withContext(Dispatchers.IO) { runCatching { FotMob.details(fid) } }
             read.getOrNull()?.let { value = it }
             failed = read.isFailure && value == null
             val g = current
             val soon = g.state == "pre" && System.currentTimeMillis() > g.dateMillis - 3 * 60 * 60 * 1000L
             delay(when {
-                read.isFailure && value == null -> 30 * 1000L
                 g.state == "in" -> 60 * 1000L
                 soon && value?.lineups?.announced != true -> 2 * 60 * 1000L
                 soon -> 5 * 60 * 1000L
@@ -1326,42 +1340,40 @@ private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> U
             })
         }
     }
-    // The league table comes with the game; the competition's knockout bracket so far (up to this
-    // game), if it has knockout rounds, is loaded after.
-    val table = details?.table.orEmpty()
-    val slug = m.leagueSlug.ifBlank { details?.leagueId.orEmpty() }
-    var knockoutLoaded by remember(m.id) { mutableStateOf(false) }
-    val knockout by produceState<List<FotMob.Round>>(emptyList(), slug, standings) {
-        if (!standings || slug.isBlank()) return@produceState
-        value = withContext(Dispatchers.IO) { runCatching { EspnGame.knockout(slug, m.dateMillis) }.getOrDefault(emptyList()) }
-        knockoutLoaded = true
+    // The league table (any game: upcoming, live or finished), loaded after the rest.
+    val table by produceState<List<FotMob.TableRow>>(emptyList(), details?.tableLeague) {
+        val d = details ?: return@produceState
+        if (d.tableLeague == null) return@produceState
+        value = withContext(Dispatchers.IO) { runCatching { FotMob.table(d.tableLeague, d.teamIds) }.getOrDefault(emptyList()) }
+    }
+    // The competition's knockout bracket, if it has one with known teams (any game in it).
+    val knockout by produceState<List<FotMob.Round>>(emptyList(), details?.leagueId) {
+        val league = details?.leagueId ?: return@produceState
+        value = withContext(Dispatchers.IO) { runCatching { FotMob.knockout(league) }.getOrDefault(emptyList()) }
     }
     val d = details
     if (d == null) {
-        Hint(if (failed) "Couldn't load this game's details. Trying again…" else "Loading…")
+        if (failed) Hint("Couldn't load this game's details from FotMob.")
+        else if (standings) Hint("No standings for this game.")
         return
     }
     // The two teams' colors, for their rows in the table and bracket: a followed team's own card
-    // color, else ESPN's color for the team.
+    // color, else FotMob's color for the team.
     val teams = Store.state.value.teams
-    val rowColors = d.colors.mapValues { (tid, hex) ->
-        teams.firstOrNull { it.id == tid }?.let { colorOf(it) }
+    val rowColors = d.colors.mapValues { (fid, hex) ->
+        teams.firstOrNull { it.fotmobId == fid }?.let { colorOf(it) }
             ?: runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrNull()
     }.filterValues { it != null }.mapValues { it.value!! }
     // The Standings tab: the table, then the knockout bracket (its games open their pages).
     if (standings) {
         if (table.isNotEmpty()) TableCard(table, rowColors)
-        if (knockout.isNotEmpty()) KnockoutCard(knockout, rowColors) { g -> onOpenGame(g.asMatch(m.league, slug)) }
-        if (table.isEmpty() && knockout.isEmpty()) Hint(if (knockoutLoaded || slug.isBlank()) "No standings for this competition." else "Loading standings…")
+        if (knockout.isNotEmpty()) KnockoutCard(knockout, rowColors) { g -> onOpenGame(g.asMatch(m.league)) }
+        if (table.isEmpty() && knockout.isEmpty()) Hint(if (d.tableLeague == null && d.leagueId == null) "No standings for this competition." else "Loading standings…")
         return
     }
     // Live and finished games: the goals so far.
     if (m.state != "pre" && d.goals.isNotEmpty()) GoalsCard(d.goals)
-    val l = d.lineups
-    if (l == null) {
-        if (m.state == "pre") Hint("Lineups are announced about an hour before kickoff.")
-        return
-    }
+    val l = d.lineups ?: return
     HorizontalDivider()
     // Official lineups; before kickoff, FotMob's predicted ones, labeled as such (they can differ).
     val predicted = l.predicted && l.hasPlayers && m.state == "pre"
@@ -1407,11 +1419,14 @@ private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> U
     }
 }
 
-/** A knockout game (ESPN's) as a game the app can show, when it isn't one the app tracks. */
-private fun FotMob.TieGame.asMatch(league: String, leagueSlug: String) = Match(
-    id = id, dateMillis = startMillis, home = home, away = away,
-    homeScore = homeScore, awayScore = awayScore, league = league, leagueSlug = leagueSlug,
-    state = when { finished -> "post"; started -> "in"; else -> "pre" }, completed = finished,
+/**
+ * A knockout game as a game the app can show (for its page), when it isn't one the app tracks:
+ * FotMob's teams, score and time; its id marks it as FotMob's.
+ */
+private fun FotMob.TieGame.asMatch(league: String) = Match(
+    id = "fotmob:$id", dateMillis = startMillis, home = home, away = away,
+    homeScore = homeScore, awayScore = awayScore, league = league,
+    state = when { finished -> "post"; started -> "in"; else -> "pre" }, completed = finished, fotmobId = id,
 )
 
 /** The goals in order: home team's on the left, away team's on the right, with assists. */
@@ -1518,13 +1533,23 @@ private fun PlayerSheet(
     p: FotMob.Player, team: String, stats: FotMob.PlayerStats?, best: Double?, tally: Tally, state: String,
     onDismiss: () -> Unit,
 ) {
+    // The player's profile (club, age, preferred foot, career), from FotMob; tapping the photo opens it in full.
+    var failed by remember(p.id) { mutableStateOf(false) }
+    val profile by produceState<FotMob.PlayerProfile?>(null, p.id) {
+        if (p.id.isBlank()) return@produceState
+        val read = withContext(Dispatchers.IO) { runCatching { FotMob.player(p.id) } }
+        value = read.getOrNull()
+        failed = read.isFailure
+    }
+    var showProfile by remember(p.id) { mutableStateOf(false) }
+    if (showProfile) PlayerProfilePage(p, profile, failed) { showProfile = false }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                PlayerPhoto(p)
+                Box(Modifier.clip(CircleShape).clickable(enabled = p.id.isNotBlank()) { showProfile = true }) { PlayerPhoto(p) }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(p.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -1532,9 +1557,14 @@ private fun PlayerSheet(
                     listOf(p.number.takeIf { it.isNotBlank() }?.let { "#$it" }, team, stats?.position)
                         .filter { !it.isNullOrBlank() }.joinToString(Streaming.DOT).takeIf { it.isNotEmpty() }
                         ?.let { Text(it, color = dim) }
-                    listOf(p.age.takeIf { it.isNotBlank() }?.let { "Age $it" }, p.country)
+                    // Their club, age and preferred foot (the profile's; the lineup's age and country until it loads).
+                    val pr = profile
+                    listOf(pr?.club, (pr?.age?.ifBlank { null } ?: p.age.ifBlank { null })?.let { "Age $it" },
+                        pr?.foot?.ifBlank { null }?.let { "$it foot" }, if (pr == null) p.country else null)
                         .filter { !it.isNullOrBlank() }.joinToString(Streaming.DOT).takeIf { it.isNotEmpty() }
                         ?.let { Text(it, color = dim) }
+                    Text(if (failed) "Couldn't load their profile from FotMob." else "Tap the photo for their profile",
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
                 p.rating?.let { RatingBadge(it, best, big = true) }
             }
@@ -1568,6 +1598,115 @@ private fun PlayerSheet(
                         Text(st.value, fontWeight = FontWeight.Bold)
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * A player's profile page, full screen over the game: photo, name, position, club, age, preferred foot,
+ * country and shirt; this season's main-league stats (matches, started, goals, rating...); career by
+ * club (years, appearances, goals, assists) and by season (with FotMob's average rating), then
+ * national team spells.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun PlayerProfilePage(p: FotMob.Player, profile: FotMob.PlayerProfile?, failed: Boolean, onBack: () -> Unit) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = onBack,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+        Scaffold(
+            topBar = {
+                TopAppBar(title = { Text(profile?.name ?: p.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
+            },
+        ) { pad ->
+            Column(
+                Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())
+                    .wrapContentWidth().widthIn(max = MAX_CONTENT_WIDTH).fillMaxWidth().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                val dim = MaterialTheme.colorScheme.onSurfaceVariant
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(76.dp)) {
+                        val context = LocalContext.current
+                        val photo by produceState<ImageBitmap?>(null, p.id) {
+                            if (p.id.isNotBlank()) value = withContext(Dispatchers.IO) { Logos.load(context, p.photo) }
+                        }
+                        Box(Modifier.fillMaxSize().clip(CircleShape).background(Color.White), contentAlignment = Alignment.Center) {
+                            photo?.let { Image(it, p.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+                                ?: Text(p.number, color = Color(0xFF1B5E20), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.headlineSmall)
+                        }
+                    }
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(profile?.name ?: p.name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                        profile?.let { pr ->
+                            listOf(pr.position, pr.shirt.ifBlank { null }?.let { "#$it" }).filter { !it.isNullOrBlank() }
+                                .joinToString(Streaming.DOT).takeIf { it.isNotEmpty() }?.let { Text(it, color = dim) }
+                            Text(pr.club, fontWeight = FontWeight.Bold)
+                            listOf(pr.age.ifBlank { null }?.let { "Age $it" }, pr.foot.ifBlank { null }?.let { "$it foot" }, pr.country)
+                                .filter { !it.isNullOrBlank() }.joinToString(Streaming.DOT).takeIf { it.isNotEmpty() }?.let { Text(it, color = dim) }
+                        }
+                    }
+                }
+                if (profile == null) {
+                    Hint(if (failed) "Couldn't load this player's profile from FotMob." else "Loading…")
+                    return@Column
+                }
+                val pr = profile
+                // This season, in their main league.
+                if (pr.seasonStats.isNotEmpty()) Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(pr.season.ifBlank { "This season" }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        pr.seasonStats.forEach { st ->
+                            Row { Text(st.label, Modifier.weight(1f)); Text(st.value, fontWeight = FontWeight.Bold) }
+                        }
+                    }
+                }
+                @Composable
+                fun Header(vararg cols: String) = Row {
+                    Text(cols[0], Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = dim)
+                    cols.drop(1).forEach { Text(it, Modifier.width(52.dp), style = MaterialTheme.typography.labelMedium, color = dim, textAlign = TextAlign.End) }
+                }
+                @Composable
+                fun Clubs(title: String, list: List<FotMob.CareerClub>) = Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Header("", "Apps", "Goals", "Assists")
+                        list.forEach { c ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(c.team, fontWeight = FontWeight.Bold)
+                                    Text("${c.from} – ${c.to ?: "now"}", style = MaterialTheme.typography.bodySmall, color = dim)
+                                }
+                                listOf(c.apps, c.goals, c.assists).forEach { Text(it, Modifier.width(52.dp), textAlign = TextAlign.End) }
+                            }
+                        }
+                    }
+                }
+                if (pr.clubs.isNotEmpty()) Clubs("Career", pr.clubs)
+                // Season by season: club, appearances, goals, assists, and the season's average rating.
+                if (pr.seasons.isNotEmpty()) Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("By season", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Header("", "Apps", "Goals", "Assists", "Rating")
+                        pr.seasons.forEach { se ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(se.season, fontWeight = FontWeight.Bold)
+                                    Text(se.team, style = MaterialTheme.typography.bodySmall, color = dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                listOf(se.apps, se.goals, se.assists).forEach { Text(it, Modifier.width(52.dp), textAlign = TextAlign.End) }
+                                Box(Modifier.width(52.dp), contentAlignment = Alignment.CenterEnd) {
+                                    se.rating?.let { RatingBadge(it, null) } ?: Text("–", color = dim)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (pr.national.isNotEmpty()) Clubs("National team", pr.national)
+                Text("Starts are given for this season only (FotMob's career history doesn't list them per season).",
+                    style = MaterialTheme.typography.bodySmall, color = dim)
             }
         }
     }
@@ -1682,7 +1821,7 @@ private fun KnockoutCard(rounds: List<FotMob.Round>, colors: Map<String, Color>,
                 round.ties.forEach { t ->
                     // A tie with one of the game's teams is filled with that team's color (the followed
                     // team's when both are in it).
-                    val followed = Store.state.value.teams.map { it.id }
+                    val followed = Store.state.value.teams.map { it.fotmobId }
                     val inTie = listOf(t.homeId, t.awayId).filter { it in colors }
                     val fill = (inTie.firstOrNull { it in followed } ?: inTie.firstOrNull())?.let { colors[it] }
                     val ink = if (fill != null) contentOn(fill) else LocalContentColor.current

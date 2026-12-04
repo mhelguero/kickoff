@@ -43,13 +43,6 @@ object Espn {
     fun leagueGames(slug: String, month: String): List<Match> =
         schedule("https://site.api.espn.com/apis/site/v2/sports/soccer/$slug/scoreboard?dates=$month&limit=500")
 
-    /** The team's players' and coaches' names, from its roster in a competition it plays ([slug], e.g. "esp.1"). */
-    fun squad(teamId: String, slug: String): List<String> {
-        val root = get("https://site.api.espn.com/apis/site/v2/sports/soccer/$slug/teams/$teamId/roster").obj
-        return root["athletes"].arr.mapNotNull { it.obj.str("displayName") } +
-            root["coach"].arr.map { it.obj }.map { "${it.str("firstName").orEmpty()} ${it.str("lastName").orEmpty()}".trim() }
-    }
-
     /** Soccer leagues and cups matching a name, e.g. "premier" -> English Premier League (eng.1), ... */
     fun searchLeagues(query: String): List<League> {
         val q = URLEncoder.encode(query, "UTF-8")
