@@ -122,8 +122,7 @@ object EspnPlayer {
         val groups = listOf(
             FotMob.StatGroup("Top stats", listOfNotNull(
                 stat("Minutes played", "general", "minutes"), stat("Goals", "offensive", "totalGoals"), stat("Assists", "offensive", "goalAssists"),
-                stat("Expected goals (xG)", "offensive", "expectedGoals"), stat("xG on target (xGOT)", "offensive", "expectedGoalsOnTarget"),
-                stat("Expected assists (xA)", "offensive", "expectedAssists"), stat("Total shots", "offensive", "totalShots"),
+                stat("Total shots", "offensive", "totalShots"),
                 stat("Shots on target", "offensive", "shotsOnTarget"), frac("Accurate passes", "offensive", "accuratePasses", "totalPasses"),
                 stat("Chances created", "offensive", "shotAssists"), stat("Big chances created", "offensive", "bigChanceCreated"),
                 stat("Big chances missed", "offensive", "bigChanceMissed"),
@@ -148,15 +147,17 @@ object EspnPlayer {
             )),
             FotMob.StatGroup("Goalkeeping", if (!keeper) emptyList() else listOfNotNull(
                 stat("Saves", "goalKeeping", "saves"), stat("Goals conceded", "goalKeeping", "goalsConceded"),
-                stat("xGOT faced", "goalKeeping", "expectedGoalsOnTargetConceded"), stat("Goals prevented", "goalKeeping", "goalsPrevented"),
                 stat("Punches", "goalKeeping", "punches"), stat("High claims", "goalKeeping", "goodHighClaim"),
                 frac("Sweeper actions", "goalKeeping", "accurateKeeperSweeper", "totalKeeperSweeper"),
             )),
-        ).filter { it.stats.isNotEmpty() }
+        ).map { g -> g.copy(stats = g.stats.filterNot { isZero(it.value) }) }.filter { it.stats.isNotEmpty() }
         return FotMob.PlayerStats("", groups)
     }
 
     // ---- helpers ----
+
+    /** "0", "0.00", "0/0", "0/5 (0%)": nothing to show. */
+    fun isZero(value: String) = value.substringBefore('/').trim().toDoubleOrNull() == 0.0
 
     /** "Right (61 of 74 shots)": the foot they shoot with most, when there are enough shots to tell. */
     private fun foot(c: Map<String, Map<String, String>>): String {
@@ -180,7 +181,7 @@ object EspnPlayer {
             if (keeper) s("Saves", "goalKeeping", "saves") else s("Shots", "offensive", "totalShots"),
             if (keeper) null else s("Shots on target", "offensive", "shotsOnTarget"),
             if (keeper) null else s("Big chances created", "offensive", "bigChanceCreated"), s("Yellow cards", "general", "yellowCards"), s("Red cards", "general", "redCards"),
-        )
+        ).filterNot { isZero(it.value) }
     }
 
     /** Competitions played in one calendar year (the rest span two, "2025/26"). */

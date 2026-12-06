@@ -72,12 +72,15 @@ object EspnGame {
                 val name = a.str("displayName").orEmpty()
                 val position = r["position"].obj
                 stats[id] = playerStats(r, position.str("displayName").orEmpty())
+                fun count(abbr: String) = r["stats"].arr.map { it.obj }.firstOrNull { it.str("abbreviation") == abbr }
+                    ?.str("value")?.toDoubleOrNull()?.toInt() ?: 0
                 r to FotMob.Player(
                     name, r.str("jersey").orEmpty(), id = id,
                     lastName = a.str("lastName") ?: name.substringAfterLast(' '),
                     cameOn = cameOn[id]?.first ?: if (r.str("subbedIn") == "true") 0 else null,
                     wentOff = wentOff[id] ?: if (r.str("subbedOut") == "true") 0 else null,
                     replaced = cameOn[id]?.second ?: r["subbedInFor"]?.obj?.get("athlete")?.obj?.str("displayName").orEmpty(),
+                    yellow = count("YC"), red = count("RC"),
                 )
             }
             val starters = place(team.str("formation").orEmpty(),

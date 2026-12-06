@@ -41,6 +41,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -1374,10 +1378,11 @@ private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> U
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         // The game's best rating (both teams, subs too) is the one shown in blue.
         val best = listOf(l.home, l.away).flatMap { it.starters + it.bench }.mapNotNull { it.rating }.maxOrNull()
-        // Goals (own goals aside) and assists per player, for the ball and boot icons.
+        // Goals, assists and own goals per player, for the ball, boot and red ball icons.
         val tally = Tally(
             d.goals.filter { it.note != "OG" && it.scorerId.isNotBlank() }.groupingBy { it.scorerId }.eachCount(),
             d.goals.filter { it.assistId.isNotBlank() }.groupingBy { it.assistId }.eachCount(),
+            d.goals.filter { it.note == "OG" && it.scorerId.isNotBlank() }.groupingBy { it.scorerId }.eachCount(),
         )
         // Tapping a player opens their details and this game's stats.
         var picked by remember(m.id) { mutableStateOf<Pair<String, Int>?>(null) }  // player id, side (0 home, 1 away)
@@ -1455,11 +1460,11 @@ private fun GoalsCard(goals: List<FotMob.Goal>) {
  */
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-private fun Pitch(starters: List<FotMob.Player>, best: Double?, tally: Tally, onPlayer: (FotMob.Player) -> Unit) {
+private fun Pitch(starters: List<FotMob.Player>, team: String, best: Double?, tally: Tally, onPlayer: (FotMob.Player) -> Unit) {
     val lines = Color.White.copy(alpha = 0.35f)
-    // A player with two or more goals and assists may need a second row of icons under the rating
-    // (icons stay full size and wrap rather than shrink), so the pitch makes room for it.
-    val extraRow = if (starters.any { (tally.goals[it.id] ?: 0) + (tally.assists[it.id] ?: 0) >= 2 }) 16.dp else 0.dp
+    // A player with two or more icons (goals, assists, cards) may need a second row of them under the
+    // rating (icons stay full size and wrap rather than shrink), so the pitch makes room for it.
+    val extraRow = if (starters.any { tally.icons(it) >= 2 }) 16.dp else 0.dp
     val top = 26.dp                // room for the front line's photos
     val bottom = 78.dp + extraRow  // room for the goalkeeper's name and rating under its photo
     // Each line of the formation (same height on the pitch), from the goalkeeper up. The pitch is
@@ -1498,7 +1503,7 @@ private fun Pitch(starters: List<FotMob.Player>, best: Double?, tally: Tally, on
                     .clickable(enabled = p.id.isNotBlank()) { onPlayer(p) },
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                PlayerPhoto(p)
+                PlayerPhoto(p, team)
                 Text(p.short, color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 // Icons that don't fit beside the rating go on the next row, at full size.
@@ -1543,14 +1548,14 @@ private fun PlayerSheet(
     }
     val stats = detailed?.copy(position = basic?.position.orEmpty()) ?: basic
     var showProfile by remember(p.id) { mutableStateOf(false) }
-    if (showProfile) PlayerProfilePage(p, profile, failed) { showProfile = false }
+    if (showProfile) PlayerProfilePage(p, team, profile, failed) { showProfile = false }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.clip(CircleShape).clickable(enabled = p.id.isNotBlank()) { showProfile = true }) { PlayerPhoto(p) }
+                Box(Modifier.clip(CircleShape).clickable(enabled = p.id.isNotBlank()) { showProfile = true }) { PlayerPhoto(p, team) }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(p.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -1569,23 +1574,24 @@ private fun PlayerSheet(
                 }
                 p.rating?.let { RatingBadge(it, best, big = true) }
             }
-            val goals = tally.goals[p.id] ?: 0
-            val assists = tally.assists[p.id] ?: 0
-            if (goals + assists > 0 || p.cameOn != null || p.wentOff != null) {
+            val icons = tally.icons(p)
+            if (icons > 0 || p.cameOn != null || p.wentOff != null) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     GoalIcons(p, tally, LocalContentColor.current)
                     p.cameOn?.let {
-                        if (goals + assists > 0) Spacer(Modifier.width(8.dp))
+                        if (icons > 0) Spacer(Modifier.width(8.dp))
                         Text("Came on $it'" + p.replaced.ifBlank { null }?.let { " for $it" }.orEmpty(),
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     p.wentOff?.let {
-                        if (goals + assists > 0 || p.cameOn != null) Spacer(Modifier.width(8.dp))
+                        if (icons > 0 || p.cameOn != null) Spacer(Modifier.width(8.dp))
                         Text("Subbed off $it'", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
-            val groups = stats?.groups.orEmpty()
+            // Stats that are 0 aren't shown.
+            val groups = stats?.groups.orEmpty().map { g -> g.copy(stats = g.stats.filterNot { EspnPlayer.isZero(it.value) }) }
+                .filter { it.stats.isNotEmpty() }
             if (groups.isEmpty()) {
                 Text(if (state == "pre") "Stats appear once the game starts." else "No stats for this player in this game.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1618,7 +1624,7 @@ private fun footShort(foot: String): String = foot.substringBefore(" (").let { i
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PlayerProfilePage(p: FotMob.Player, profile: EspnPlayer.Profile?, failed: Boolean, onBack: () -> Unit) {
+private fun PlayerProfilePage(p: FotMob.Player, team: String, profile: EspnPlayer.Profile?, failed: Boolean, onBack: () -> Unit) {
     var careerFailed by remember(p.id) { mutableStateOf(false) }
     val career by produceState<EspnPlayer.Career?>(null, p.id) {
         val read = withContext(Dispatchers.IO) { runCatching { EspnPlayer.career(p.id) } }
@@ -1643,7 +1649,7 @@ private fun PlayerProfilePage(p: FotMob.Player, profile: EspnPlayer.Profile?, fa
                     Box(Modifier.size(76.dp)) {
                         val context = LocalContext.current
                         val photo by produceState<ImageBitmap?>(null, p.id) {
-                            if (p.id.isNotBlank()) value = withContext(Dispatchers.IO) { Logos.load(context, p.photo) }
+                            value = withContext(Dispatchers.IO) { PlayerPhotos.load(context, p, team) }
                         }
                         Box(Modifier.fillMaxSize().clip(CircleShape).background(Color.White), contentAlignment = Alignment.Center) {
                             photo?.let { Image(it, p.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
@@ -1737,25 +1743,48 @@ private fun PlayerProfilePage(p: FotMob.Player, profile: EspnPlayer.Profile?, fa
 }
 
 /** Goals and assists per FotMob player id. */
-private data class Tally(val goals: Map<String, Int>, val assists: Map<String, Int>)
+private data class Tally(val goals: Map<String, Int>, val assists: Map<String, Int>, val ownGoals: Map<String, Int> = emptyMap()) {
+    /** How many icons the player gets: goals, assists, own goals and cards. */
+    fun icons(p: FotMob.Player) = (goals[p.id] ?: 0) + (assists[p.id] ?: 0) + (ownGoals[p.id] ?: 0) +
+        (if (p.red > 0) minOf(p.yellow, 1) else p.yellow) + p.red
+}
 
-/** A ball per goal and a boot per assist, like the goals list. */
+/**
+ * What the player did in the game: a ball per goal, a boot per assist (like the goals list), a red
+ * ball per own goal, and their yellow and red cards.
+ */
 @Composable
 private fun GoalIcons(p: FotMob.Player, tally: Tally, bootTint: Color, modifier: Modifier = Modifier) {
     repeat(tally.goals[p.id] ?: 0) {
         Image(painterResource(R.drawable.ball), contentDescription = "Goal", modifier = modifier.size(14.dp))
     }
+    repeat(tally.ownGoals[p.id] ?: 0) {
+        Image(painterResource(R.drawable.ball), contentDescription = "Own goal", modifier = modifier.size(14.dp),
+            colorFilter = ColorFilter.tint(Color(0xFFD32F2F), BlendMode.Modulate))
+    }
     repeat(tally.assists[p.id] ?: 0) {
         Icon(painterResource(R.drawable.ic_cleats), contentDescription = "Assist", modifier = modifier.size(14.dp), tint = bootTint)
+    }
+    // A second yellow shows as the yellow and the red.
+    repeat(if (p.red > 0) minOf(p.yellow, 1) else p.yellow) { CardIcon(Color(0xFFFFD600), "Yellow card", modifier) }
+    repeat(p.red) { CardIcon(Color(0xFFD32F2F), "Red card", modifier) }
+}
+
+/** A small card, upright like the referee's. */
+@Composable
+private fun CardIcon(color: Color, description: String, modifier: Modifier = Modifier) {
+    Box(modifier.size(14.dp).semantics { contentDescription = description }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(width = 9.dp, height = 12.dp).background(color, RoundedCornerShape(1.5.dp))
+            .border(0.5.dp, Color.Black.copy(alpha = 0.3f), RoundedCornerShape(1.5.dp)))
     }
 }
 
 /** The player's photo in a white circle with the shirt number in a corner; just the number until (or unless) it loads. */
 @Composable
-private fun PlayerPhoto(p: FotMob.Player) {
+private fun PlayerPhoto(p: FotMob.Player, team: String) {
     val context = LocalContext.current
     val photo by produceState<ImageBitmap?>(null, p.id) {
-        if (p.id.isNotBlank()) value = withContext(Dispatchers.IO) { Logos.load(context, p.photo) }
+        value = withContext(Dispatchers.IO) { PlayerPhotos.load(context, p, team) }
     }
     Box(Modifier.size(38.dp)) {
         Box(Modifier.size(36.dp).align(Alignment.Center).clip(CircleShape).background(Color.White), contentAlignment = Alignment.Center) {
@@ -1899,10 +1928,11 @@ private fun LineupCard(side: FotMob.Side, best: Double?, tally: Tally, onPlayer:
                 if (side.formation.isNotBlank()) Text(side.formation, fontWeight = FontWeight.Bold)
             }
             // On a pitch in their formation when FotMob places them, else as a list.
-            if (side.starters.all { it.x != null && it.y != null }) Pitch(side.starters, best, tally, onPlayer)
+            if (side.starters.all { it.x != null && it.y != null }) Pitch(side.starters, side.name, best, tally, onPlayer)
             else side.starters.forEach { p ->
-                Row(Modifier.clickable(enabled = p.id.isNotBlank()) { onPlayer(p) }, verticalAlignment = Alignment.CenterVertically) {
-                    Text(p.number, modifier = Modifier.width(32.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(Modifier.clickable(enabled = p.id.isNotBlank()) { onPlayer(p) }.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    PlayerPhoto(p, side.name)
+                    Spacer(Modifier.width(8.dp))
                     // The name wraps before the icons shrink.
                     Row(Modifier.weight(1f).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(p.name + p.wentOff?.let { "  ▼$it'" }.orEmpty(), modifier = Modifier.weight(1f, fill = false))
@@ -1926,7 +1956,7 @@ private fun LineupCard(side: FotMob.Side, best: Double?, tally: Tally, onPlayer:
                 Text("Subs", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                 subs.chunked(2).forEach { pair ->
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        pair.forEach { p -> SubCell(p, p in cameOn, best, tally, Modifier.weight(1f)) { onPlayer(p) } }
+                        pair.forEach { p -> SubCell(p, side.name, p in cameOn, best, tally, Modifier.weight(1f)) { onPlayer(p) } }
                         if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
@@ -1935,13 +1965,14 @@ private fun LineupCard(side: FotMob.Side, best: Double?, tally: Tally, onPlayer:
     }
 }
 
-/** One sub in the two-column list: number, name, goal and assist icons, rating; when they came on and for whom. */
+/** One sub in the two-column list: photo, name, goal, assist and card icons, rating; when they came on and for whom. */
 @Composable
-private fun SubCell(p: FotMob.Player, played: Boolean, best: Double?, tally: Tally, modifier: Modifier, onClick: () -> Unit) {
+private fun SubCell(p: FotMob.Player, team: String, played: Boolean, best: Double?, tally: Tally, modifier: Modifier, onClick: () -> Unit) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     Column(modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = p.id.isNotBlank(), onClick = onClick).padding(vertical = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(p.number, modifier = Modifier.width(24.dp), color = dim, style = MaterialTheme.typography.bodySmall)
+            PlayerPhoto(p, team)
+            Spacer(Modifier.width(6.dp))
             Text(p.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
                 color = if (played) LocalContentColor.current else dim, maxLines = 2, overflow = TextOverflow.Ellipsis)
             GoalIcons(p, tally, dim)
@@ -1950,7 +1981,7 @@ private fun SubCell(p: FotMob.Player, played: Boolean, best: Double?, tally: Tal
         // "▲ 67' for Bernardo Silva"
         if (played) p.cameOn?.let { min ->
             Text("▲ $min'" + p.replaced.ifBlank { null }?.let { " for $it" }.orEmpty(), color = Color(0xFF2E9E4F),
-                style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 24.dp), maxLines = 2)
+                style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 44.dp), maxLines = 2)
         }
     }
 }

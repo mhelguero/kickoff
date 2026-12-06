@@ -100,6 +100,8 @@ object FotMob {
         val country: String = "",
         val wentOff: Int? = null,   // for starters: the minute they were subbed off, if they were
         val replaced: String = "",  // for subs who came on: who they replaced
+        val yellow: Int = 0,        // cards in this game
+        val red: Int = 0,
     ) {
         /** The player's photo (ESPN's; the app's player ids are ESPN's since FotMob closed its data). */
         val photo get() = "https://a.espncdn.com/i/headshots/soccer/players/full/$id.png"
@@ -356,6 +358,31 @@ object FotMob {
                 o.str("id").orEmpty(), o.str("played")?.toIntOrNull() ?: 0, o.str("goalConDiff")?.toIntOrNull() ?: 0,
                 o.str("pts")?.toIntOrNull() ?: 0)
         }
+    }
+
+    /**
+     * A player's photo on FotMob (ESPN has photos for few players): FotMob's player search for their
+     * name, kept only when the result plays for [team] (a club), or else is the one player with
+     * exactly that name. Null when no result is sure to be them.
+     */
+    fun playerPhoto(name: String, team: String): String? {
+        fun words(s: String) = s.split(Regex("[\\s\\-]+")).map { norm(it) }.filter { it.length >= 3 && it !in GENERIC && it != "w" }
+        val teamWords = words(team).toSet()
+        val last = name.split(' ').lastOrNull().orEmpty()
+        for (term in listOf(name, last).distinct().filter { it.length >= 3 }) {
+            val found = get("$BASE/search/suggest?term=${URLEncoder.encode(term, "UTF-8")}&lang=en").arr
+                .flatMap { it.obj["suggestions"].arr }.map { it.obj }
+                .filter { it.str("type") == "player" && it.str("isCoach") != "true" }.distinctBy { it.str("id") }
+            // Their surname in the result's name, and the result's team is the side's team.
+            val sameTeam = found.filter { f ->
+                norm(last) in norm(f.str("name")) &&
+                    (norm(f.str("teamName")?.removeSuffix("(W)")) == norm(team) || words(f.str("teamName").orEmpty()).any { it in teamWords })
+            }
+            val exact = found.filter { norm(it.str("name")) == norm(name) }
+            val pick = sameTeam.singleOrNull() ?: exact.singleOrNull() ?: continue
+            return pick.str("id")?.let { "https://images.fotmob.com/image_resources/playerimages/$it.png" }
+        }
+        return null
     }
 
     private val GENERIC = setOf("fc", "cf", "sc", "cd", "club", "deportivo", "atletico", "real", "united", "city")
