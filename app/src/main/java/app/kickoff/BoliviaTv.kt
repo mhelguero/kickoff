@@ -18,12 +18,17 @@ object BoliviaTv {
     private val DATE = Regex("""\b(\d{1,2})/(\d{1,2})/(\d{4})\b""")
 
     /** The team's upcoming televised games; empty if the site has no page for [team]. */
-    fun listings(team: String): List<Listing> = parse(
-        Jsoup.connect("$BASE/equipo/${slug(team)}")
-            .userAgent("Mozilla/5.0 (Linux; Android) Kickoff/1.0")
-            .timeout(15_000)
-            .get()
-    )
+    fun listings(team: String): List<Listing> = parse(connect("$BASE/equipo/${slug(team)}"))
+
+    /**
+     * Every televised game of Bolivia's league and its cup: the site's competition pages, which list
+     * all the clubs' games (its team pages are named its own way, "club-aurora", "cdt-real-oruro").
+     */
+    fun bolivianCompetitions(): List<Listing> = listOf("lfpb", "copa-division-profesional-bolivia").flatMap { page ->
+        runCatching { parse(connect("$BASE/competicion/$page")) }.getOrDefault(emptyList())
+    }
+
+    private fun connect(url: String) = Jsoup.connect(url).userAgent("Mozilla/5.0 (Linux; Android) Kickoff/1.0").timeout(15_000).get()
 
     fun parse(doc: org.jsoup.nodes.Document): List<Listing> {
         // The date in effect at each element, in document order: a date heading, then its games.

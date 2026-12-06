@@ -145,9 +145,17 @@ object Tracker {
         if (games.isEmpty()) return
         val pages = mutableMapOf<String, List<BoliviaTv.Listing>>()   // followed team id -> its listings
         val found = mutableMapOf<String, List<String>>()               // match id -> Bolivian channels
+        fun names(l: BoliviaTv.Listing, team: String) = l.teams.any { BoliviaTv.sameTeam(it, team) }
+        // All of the Bolivian league's and cup's games, read once (only when there's a Bolivian club game).
+        val competitions by lazy { BoliviaTv.bolivianCompetitions() }
         for (m in games) {
             val date = Instant.ofEpochMilli(m.dateMillis).atZone(BOLIVIA_ZONE).toLocalDate()
-            val listing = s0.teams.filter { it.id in m.teamIds }.firstNotNullOfOrNull { team ->
+            // A Bolivian club game: on the competition pages, by its date and teams (one of the two is
+            // enough when names differ, "GV San José": a team plays once a day).
+            val fromCompetition = if (!m.leagueSlug.startsWith("bol.")) null else competitions.filter { it.date == date }.let { day ->
+                day.firstOrNull { names(it, m.home) && names(it, m.away) } ?: day.firstOrNull { names(it, m.home) || names(it, m.away) }
+            }
+            val listing = fromCompetition ?: s0.teams.filter { it.id in m.teamIds }.firstNotNullOfOrNull { team ->
                 val list = pages.getOrPut(team.id) {
                     runCatching { BoliviaTv.listings(team.name) }.onFailure { Log.w(TAG, "Bolivia TV ${team.name}", it) }
                         .getOrDefault(emptyList())
@@ -155,7 +163,6 @@ object Tracker {
                 // The page is this team's, and a team plays once a day: the date settles it, the
                 // names (which can differ: "GV San José") only pick between rows if ever needed.
                 val sameDay = list.filter { it.date == date }
-                fun names(l: BoliviaTv.Listing, team: String) = l.teams.any { BoliviaTv.sameTeam(it, team) }
                 sameDay.firstOrNull { names(it, m.home) && names(it, m.away) } ?: sameDay.firstOrNull()
             } ?: continue
             found[m.id] = listing.channels
