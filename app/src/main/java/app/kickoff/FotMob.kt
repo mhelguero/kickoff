@@ -101,8 +101,8 @@ object FotMob {
         val wentOff: Int? = null,   // for starters: the minute they were subbed off, if they were
         val replaced: String = "",  // for subs who came on: who they replaced
     ) {
-        /** FotMob's photo of the player. */
-        val photo get() = "https://images.fotmob.com/image_resources/playerimages/$id.png"
+        /** The player's photo (ESPN's; the app's player ids are ESPN's since FotMob closed its data). */
+        val photo get() = "https://a.espncdn.com/i/headshots/soccer/players/full/$id.png"
 
         /** The name on the pitch: the surname, unless that's short and the whole name is too ("Vinícius Júnior"). */
         val short get() = when {
@@ -153,7 +153,8 @@ object FotMob {
         val teamIds: List<String>,
         val leagueId: String?,                 // the competition (its parent for e.g. a group stage)
         val colors: Map<String, String>,       // FotMob team id -> team color ("#085098")
-        val playerStats: Map<String, PlayerStats> = emptyMap(),  // FotMob player id -> this game's stats
+        val playerStats: Map<String, PlayerStats> = emptyMap(),  // player id -> this game's stats
+        val table: List<TableRow> = emptyList(),  // the league table (ESPN gives it with the game)
     )
 
     /** One stat, ready to show: "Accurate passes", "16/17 (94%)". */
@@ -433,58 +434,6 @@ object FotMob {
                     score = status.str("scoreStr").orEmpty(), finished = status.str("finished") == "true")
             }.getOrNull()
         }
-
-    /** A player's season at a club: appearances, goals, assists and FotMob's average rating. */
-    data class CareerSeason(val season: String, val team: String, val teamId: String, val apps: String, val goals: String,
-                            val assists: String, val rating: Double?)
-    /** A spell at a club: from and to (years; to is null while there), appearances, goals, assists. */
-    data class CareerClub(val team: String, val teamId: String, val from: String, val to: String?, val apps: String,
-                          val goals: String, val assists: String)
-    /**
-     * A player's profile: club, age, preferred foot, country, position, shirt; this season's main
-     * league stats (FotMob's top card: matches, started, goals, rating...); and career, by club and by
-     * season (senior teams; national team spells too).
-     */
-    data class PlayerProfile(
-        val id: String, val name: String, val club: String, val clubId: String, val age: String, val foot: String,
-        val country: String, val position: String, val shirt: String, val season: String, val seasonStats: List<Stat>,
-        val clubs: List<CareerClub>, val seasons: List<CareerSeason>, val national: List<CareerClub>,
-    ) {
-        val photo get() = "https://images.fotmob.com/image_resources/playerimages/$id.png"
-    }
-
-    private val profiles = mutableMapOf<String, PlayerProfile>()
-
-    /** A player's profile (kept for the rest of the app's run once read). */
-    fun player(id: String): PlayerProfile =
-        synchronized(profiles) { profiles[id] } ?: parsePlayer(get("$BASE/playerData?id=$id").obj).also { synchronized(profiles) { profiles[id] = it } }
-
-    fun parsePlayer(d: JsonObject): PlayerProfile {
-        val info = d["playerInformation"].arr.map { it.obj }.associate { it.str("title").orEmpty() to it["value"].obj }
-        fun infoText(title: String) = info[title]?.let { it.str("fallback") ?: it.str("numberValue") }.orEmpty()
-        val top = d["firstSeasonStats"].obj["topStatCard"].obj["items"].arr.map { it.obj }
-            .mapNotNull { i -> Stat(i.str("title") ?: return@mapNotNull null, i.str("statValue") ?: return@mapNotNull null) }
-        val career = d["careerHistory"].obj["careerItems"].obj
-        fun year(s: String?) = s?.take(4)
-        fun clubs(entries: JsonElement?) = entries.arr.map { it.obj }.map { e ->
-            CareerClub(e.str("team").orEmpty(), e.str("teamId").orEmpty(), year(e.str("startDate")).orEmpty(), year(e.str("endDate")),
-                e.str("appearances") ?: "0", e.str("goals") ?: "0", e.str("assists") ?: "0")
-        }
-        val senior = career["senior"].obj
-        return PlayerProfile(
-            d.str("id").orEmpty(), d.str("name").orEmpty(), d["primaryTeam"].obj.str("teamName").orEmpty(),
-            d["primaryTeam"].obj.str("teamId").orEmpty(), infoText("Age"), infoText("Preferred foot"), infoText("Country"),
-            d["positionDescription"].obj["primaryPosition"].obj.str("label").orEmpty(), infoText("Shirt"),
-            listOfNotNull(d["mainLeague"].obj.str("leagueName"), d["mainLeague"].obj.str("season")).joinToString(" "), top,
-            clubs(senior["teamEntries"]),
-            senior["seasonEntries"].arr.map { it.obj }.map { e ->
-                CareerSeason(e.str("seasonName").orEmpty(), e.str("team").orEmpty(), e.str("teamId").orEmpty(),
-                    e.str("appearances") ?: "0", e.str("goals") ?: "0", e.str("assists") ?: "0",
-                    e["rating"].obj.str("rating")?.toDoubleOrNull())
-            },
-            clubs(career["national team"].obj["teamEntries"]),
-        )
-    }
 
     /** A game's official highlights video (usually YouTube) and its thumbnail image. */
     data class Highlight(val url: String, val image: String?)
