@@ -11,7 +11,7 @@ import kotlinx.coroutines.sync.withPermit
  * player is looked up once; a player with none is looked up again after a week.
  */
 object PlayerPhotos {
-    private const val PREFS = "player_photos"
+    private const val PREFS = "player_photos_2"   // "_2": looked up again with the better name matching
     private const val RETRY_MS = 7 * 24 * 3600_000L
     private val gate = Semaphore(4)   // a lineup asks for 40 photos at once: a few searches at a time
 

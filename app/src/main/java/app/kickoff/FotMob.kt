@@ -362,28 +362,44 @@ object FotMob {
 
     /**
      * A player's photo on FotMob (ESPN has photos for few players): FotMob's player search for their
-     * name, kept only when the result plays for [team] (a club), or else is the one player with
-     * exactly that name. Null when no result is sure to be them.
+     * name, then their surname, first name or other names (ESPN may give a full name, "Ronivan Bispo
+     * Dos Santos", where FotMob has "Ronivan"). A result is kept only when it plays for [team] and
+     * shares more of the player's names than any other result there, or else is the one player with
+     * exactly that (two-word or longer) name. Null when no result is sure to be them.
      */
     fun playerPhoto(name: String, team: String): String? {
         fun words(s: String) = s.split(Regex("[\\s\\-]+")).map { norm(it) }.filter { it.length >= 3 && it !in GENERIC && it != "w" }
         val teamWords = words(team).toSet()
-        val last = name.split(' ').lastOrNull().orEmpty()
-        for (term in listOf(name, last).distinct().filter { it.length >= 3 }) {
+        val names = name.split(Regex("\\s+")).map { norm(it) }.filter { it.length >= 3 && it !in NAME_PARTICLES }.distinct()
+        val parts = name.split(Regex("\\s+")).filter { norm(it).length >= 3 && norm(it) !in NAME_PARTICLES }
+        // The whole name, the last name, the one before it ("Cristhian Raúl Abastoflor Subirana": the
+        // father's surname, which is the one used), then the first name.
+        val terms = (listOf(name) + listOfNotNull(parts.lastOrNull(), parts.getOrNull(parts.size - 2)?.takeIf { parts.size >= 3 },
+            parts.firstOrNull())).distinct()
+        for (term in terms) {
             val found = get("$BASE/search/suggest?term=${URLEncoder.encode(term, "UTF-8")}&lang=en").arr
                 .flatMap { it.obj["suggestions"].arr }.map { it.obj }
                 .filter { it.str("type") == "player" && it.str("isCoach") != "true" }.distinctBy { it.str("id") }
-            // Their surname in the result's name, and the result's team is the side's team.
-            val sameTeam = found.filter { f ->
-                norm(last) in norm(f.str("name")) &&
-                    (norm(f.str("teamName")?.removeSuffix("(W)")) == norm(team) || words(f.str("teamName").orEmpty()).any { it in teamWords })
+            // Results on the side's team, by how many of the player's names they share.
+            val onTeam = found.filter { f ->
+                norm(f.str("teamName")?.removeSuffix("(W)")) == norm(team) || words(f.str("teamName").orEmpty()).any { it in teamWords }
+            }.associateWith { f -> words(f.str("name").orEmpty()).count { it in names } }.filter { (f, shared) ->
+                // Their surname, two of their names, or the result's only name ("Ronivan"): a shared
+                // first name alone could be a teammate.
+                val theirs = words(f.str("name").orEmpty())
+                shared >= 2 || (shared == 1 && (names.lastOrNull() in theirs || theirs.size == 1))
             }
-            val exact = found.filter { norm(it.str("name")) == norm(name) }
-            val pick = sameTeam.singleOrNull() ?: exact.singleOrNull() ?: continue
+            val best = onTeam.values.maxOrNull()
+            val sameTeam = onTeam.filterValues { it == best }.keys.singleOrNull()
+            val exact = if (names.size >= 2) found.filter { norm(it.str("name")) == norm(name) }.singleOrNull() else null
+            val pick = sameTeam ?: exact ?: continue
             return pick.str("id")?.let { "https://images.fotmob.com/image_resources/playerimages/$it.png" }
         }
         return null
     }
+
+    /** Short words in names that say nothing about who it is: "Dos Santos", "De la Cruz". */
+    private val NAME_PARTICLES = setOf("dos", "das", "del", "los", "las", "van", "von", "der", "den", "junior", "filho", "neto")
 
     private val GENERIC = setOf("fc", "cf", "sc", "cd", "club", "deportivo", "atletico", "real", "united", "city")
 
