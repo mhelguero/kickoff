@@ -2,8 +2,13 @@ package app.kickoff
 
 import android.content.Context
 import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Players' photos: ESPN's when it has one (few players), else FotMob's, found by searching FotMob for
@@ -15,9 +20,32 @@ object PlayerPhotos {
     private const val RETRY_MS = 7 * 24 * 3600_000L
     private val gate = Semaphore(4)   // a lineup asks for 40 photos at once: a few searches at a time
 
-    /** Call off the main thread. [team]: the team they play for in this game. */
-    suspend fun load(context: Context, p: FotMob.Player, team: String): ImageBitmap? {
+    /** Starters' (and tapped players') photos still loading: subs' wait for them. */
+    private val firstLoading = MutableStateFlow(0)
+
+    /**
+     * [team]: the team they play for in this game. [first]: a starter (or a player whose panel is
+     * open), loaded before any sub, whose photo waits until no starter's is loading.
+     */
+    suspend fun load(context: Context, p: FotMob.Player, team: String, first: Boolean = true): ImageBitmap? {
         if (p.id.isBlank()) return null
+        if (!first) {
+            firstLoading.first { it == 0 }
+            return find(context, p, team)
+        }
+        firstLoading.update { it + 1 }
+        try {
+            return find(context, p, team)
+        } finally {
+            firstLoading.update { it - 1 }
+        }
+    }
+
+    private suspend fun find(context: Context, p: FotMob.Player, team: String): ImageBitmap? = withContext(Dispatchers.IO) {
+        findOnIo(context, p, team)
+    }
+
+    private suspend fun findOnIo(context: Context, p: FotMob.Player, team: String): ImageBitmap? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val saved = prefs.getString(p.id, null)
         if (saved != null && saved.startsWith("http")) Logos.load(context, saved)?.let { return it }

@@ -1484,8 +1484,7 @@ private fun Pitch(starters: List<FotMob.Player>, team: String, best: Double?, ta
             drawRect(lines, Offset(w * 0.2f, h * 0.84f), Size(w * 0.6f, h * 0.16f), style = stroke)
             drawRect(lines, Offset(w * 0.36f, h * 0.94f), Size(w * 0.28f, h * 0.06f), style = stroke)
         }
-        val ys = starters.mapNotNull { it.y }
-        val (lowY, highY) = (ys.minOrNull() ?: 0f) to (ys.maxOrNull() ?: 1f)
+        val rows = lineOf.values.distinct().sorted()
         // A name may be as wide as the gap to its nearest neighbour in its line, so names in a
         // crowded line wrap instead of overlapping.
         val widthOf = starters.associateWith { p ->
@@ -1495,7 +1494,8 @@ private fun Pitch(starters: List<FotMob.Player>, team: String, best: Double?, ta
         }
         starters.forEach { p ->
             val markerWidth = widthOf.getValue(p)
-            val depth = if (highY > lowY) (p.y!! - lowY) / (highY - lowY) else 0f
+            // Lines evenly spaced up the pitch, in order (each line has room for its photos and names).
+            val depth = if (rows.size > 1) rows.indexOf(lineOf.getValue(p)) / (rows.size - 1f) else 0f
             val centerX = (maxWidth * p.x!!).coerceIn(markerWidth / 2, maxWidth - markerWidth / 2)
             val centerY = maxHeight - bottom - (maxHeight - top - bottom) * depth
             Column(
@@ -1649,7 +1649,7 @@ private fun PlayerProfilePage(p: FotMob.Player, team: String, profile: EspnPlaye
                     Box(Modifier.size(76.dp)) {
                         val context = LocalContext.current
                         val photo by produceState<ImageBitmap?>(null, p.id) {
-                            value = withContext(Dispatchers.IO) { PlayerPhotos.load(context, p, team) }
+                            value = PlayerPhotos.load(context, p, team)
                         }
                         Box(Modifier.fillMaxSize().clip(CircleShape).background(Color.White), contentAlignment = Alignment.Center) {
                             photo?.let { Image(it, p.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
@@ -1781,10 +1781,10 @@ private fun CardIcon(color: Color, description: String, modifier: Modifier = Mod
 
 /** The player's photo in a white circle with the shirt number in a corner; just the number until (or unless) it loads. */
 @Composable
-private fun PlayerPhoto(p: FotMob.Player, team: String) {
+private fun PlayerPhoto(p: FotMob.Player, team: String, first: Boolean = true) {
     val context = LocalContext.current
     val photo by produceState<ImageBitmap?>(null, p.id) {
-        value = withContext(Dispatchers.IO) { PlayerPhotos.load(context, p, team) }
+        value = PlayerPhotos.load(context, p, team, first)   // starters' photos first, subs' after
     }
     Box(Modifier.size(38.dp)) {
         Box(Modifier.size(36.dp).align(Alignment.Center).clip(CircleShape).background(Color.White), contentAlignment = Alignment.Center) {
@@ -1971,7 +1971,7 @@ private fun SubCell(p: FotMob.Player, team: String, played: Boolean, best: Doubl
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     Column(modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = p.id.isNotBlank(), onClick = onClick).padding(vertical = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            PlayerPhoto(p, team)
+            PlayerPhoto(p, team, first = false)
             Spacer(Modifier.width(6.dp))
             Text(p.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
                 color = if (played) LocalContentColor.current else dim, maxLines = 2, overflow = TextOverflow.Ellipsis)

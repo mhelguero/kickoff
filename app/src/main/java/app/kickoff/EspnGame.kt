@@ -83,8 +83,12 @@ object EspnGame {
                     yellow = count("YC"), red = count("RC"),
                 )
             }
-            val starters = place(team.str("formation").orEmpty(),
-                players.filter { it.first.str("starter") == "true" }.map { (r, p) -> r["position"].obj.str("abbreviation").orEmpty() to p })
+            val starterRows = players.filter { it.first.str("starter") == "true" }
+            // By each starter's place in the formation (Opta's numbering, given from when the lineup
+            // is out); else from their positions, which before kickoff are only D, M or F.
+            val starters = placeByNumber(team.str("formation").orEmpty(),
+                starterRows.map { (r, p) -> r.str("formationPlace")?.toIntOrNull() to p })
+                ?: place(team.str("formation").orEmpty(), starterRows.map { (r, p) -> r["position"].obj.str("abbreviation").orEmpty() to p })
             return FotMob.Side(team["team"].obj.str("displayName").orEmpty(), team.str("formation").orEmpty(),
                 starters, players.filter { it.first.str("starter") != "true" }.map { it.second }, "", emptyList())
         }
@@ -136,6 +140,49 @@ object EspnGame {
             else -> 0
         }
     }
+
+    /**
+     * Starters placed by their formation place (1 the goalkeeper, 2 the right back... in Opta's
+     * numbering, which ESPN uses), or null when the formation isn't one of [LAYOUTS] or the places
+     * aren't 1 to 11.
+     */
+    private fun placeByNumber(formation: String, starters: List<Pair<Int?, FotMob.Player>>): List<FotMob.Player>? {
+        val layout = LAYOUTS[formation.filter { it.isDigit() }] ?: return null
+        if (starters.size != 11 || starters.mapNotNull { it.first }.sorted() != (1..11).toList()) return null
+        return starters.sortedBy { it.first }.map { (n, p) -> layout[n!! - 1].let { (x, y) -> p.copy(x = x, y = y) } }
+    }
+
+    /**
+     * Where each formation place plays, as (x: 0 the team's left to 1 its right, y: 0.05 own goal
+     * to 0.9 attack), places 1 to 11 in order, by formation ("4231" for 4-2-3-1). From Opta's
+     * formation layouts as mplsoccer draws them.
+     */
+    private val LAYOUTS: Map<String, List<Pair<Float, Float>>> = mapOf(
+        "442" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.625f to 0.560f, 0.625f to 0.220f, 0.375f to 0.220f, 0.875f to 0.560f, 0.375f to 0.560f, 0.375f to 0.900f, 0.625f to 0.900f, 0.125f to 0.560f),
+        "41212" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.500f to 0.390f, 0.625f to 0.220f, 0.375f to 0.220f, 0.700f to 0.560f, 0.500f to 0.730f, 0.375f to 0.900f, 0.625f to 0.900f, 0.300f to 0.560f),
+        "433" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.500f to 0.390f, 0.625f to 0.220f, 0.375f to 0.220f, 0.700f to 0.560f, 0.300f to 0.560f, 0.500f to 0.900f, 0.900f to 0.730f, 0.100f to 0.730f),
+        "451" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.700f to 0.560f, 0.625f to 0.220f, 0.375f to 0.220f, 0.900f to 0.560f, 0.300f to 0.560f, 0.500f to 0.900f, 0.500f to 0.560f, 0.100f to 0.560f),
+        "4411" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.625f to 0.560f, 0.625f to 0.220f, 0.375f to 0.220f, 0.875f to 0.560f, 0.375f to 0.560f, 0.500f to 0.900f, 0.500f to 0.730f, 0.125f to 0.560f),
+        "4141" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.500f to 0.390f, 0.625f to 0.220f, 0.375f to 0.220f, 0.875f to 0.560f, 0.625f to 0.560f, 0.500f to 0.900f, 0.375f to 0.560f, 0.125f to 0.560f),
+        "4231" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.300f to 0.390f, 0.625f to 0.220f, 0.375f to 0.220f, 0.900f to 0.730f, 0.700f to 0.390f, 0.500f to 0.900f, 0.500f to 0.730f, 0.100f to 0.730f),
+        "4321" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.500f to 0.560f, 0.625f to 0.220f, 0.375f to 0.220f, 0.300f to 0.560f, 0.700f to 0.560f, 0.500f to 0.900f, 0.900f to 0.730f, 0.100f to 0.730f),
+        "532" to listOf(0.500f to 0.050f, 0.900f to 0.220f, 0.100f to 0.220f, 0.300f to 0.220f, 0.500f to 0.220f, 0.700f to 0.220f, 0.700f to 0.560f, 0.500f to 0.390f, 0.375f to 0.900f, 0.625f to 0.900f, 0.300f to 0.560f),
+        "541" to listOf(0.500f to 0.050f, 0.900f to 0.220f, 0.100f to 0.220f, 0.300f to 0.220f, 0.500f to 0.220f, 0.700f to 0.220f, 0.875f to 0.560f, 0.625f to 0.560f, 0.500f to 0.900f, 0.375f to 0.560f, 0.125f to 0.560f),
+        "352" to listOf(0.500f to 0.050f, 0.900f to 0.390f, 0.100f to 0.390f, 0.300f to 0.220f, 0.500f to 0.220f, 0.700f to 0.220f, 0.700f to 0.560f, 0.300f to 0.560f, 0.375f to 0.900f, 0.625f to 0.900f, 0.500f to 0.560f),
+        "343" to listOf(0.500f to 0.050f, 0.900f to 0.390f, 0.100f to 0.390f, 0.300f to 0.220f, 0.500f to 0.220f, 0.700f to 0.220f, 0.700f to 0.560f, 0.300f to 0.560f, 0.500f to 0.900f, 0.900f to 0.730f, 0.100f to 0.730f),
+        "31312" to listOf(0.500f to 0.050f, 0.700f to 0.475f, 0.300f to 0.475f, 0.300f to 0.192f, 0.500f to 0.192f, 0.700f to 0.192f, 0.500f to 0.333f, 0.500f to 0.475f, 0.500f to 0.758f, 0.700f to 0.900f, 0.300f to 0.900f),
+        "4222" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.700f to 0.560f, 0.625f to 0.220f, 0.375f to 0.220f, 0.900f to 0.730f, 0.300f to 0.560f, 0.300f to 0.900f, 0.700f to 0.900f, 0.100f to 0.730f),
+        "3511" to listOf(0.500f to 0.050f, 0.900f to 0.390f, 0.100f to 0.390f, 0.300f to 0.220f, 0.700f to 0.220f, 0.500f to 0.220f, 0.700f to 0.560f, 0.300f to 0.560f, 0.500f to 0.900f, 0.500f to 0.730f, 0.500f to 0.390f),
+        "3421" to listOf(0.500f to 0.050f, 0.875f to 0.390f, 0.125f to 0.390f, 0.300f to 0.220f, 0.500f to 0.220f, 0.700f to 0.220f, 0.625f to 0.390f, 0.375f to 0.390f, 0.500f to 0.900f, 0.625f to 0.730f, 0.375f to 0.730f),
+        "3412" to listOf(0.500f to 0.050f, 0.900f to 0.390f, 0.100f to 0.390f, 0.300f to 0.220f, 0.500f to 0.220f, 0.700f to 0.220f, 0.700f to 0.560f, 0.300f to 0.560f, 0.500f to 0.730f, 0.700f to 0.900f, 0.300f to 0.900f),
+        "3142" to listOf(0.500f to 0.050f, 0.875f to 0.560f, 0.125f to 0.560f, 0.500f to 0.220f, 0.700f to 0.220f, 0.300f to 0.220f, 0.625f to 0.560f, 0.500f to 0.390f, 0.700f to 0.900f, 0.300f to 0.900f, 0.375f to 0.560f),
+        "31213" to listOf(0.500f to 0.050f, 0.700f to 0.560f, 0.300f to 0.560f, 0.300f to 0.220f, 0.500f to 0.220f, 0.700f to 0.220f, 0.500f to 0.730f, 0.500f to 0.390f, 0.500f to 0.900f, 0.900f to 0.730f, 0.100f to 0.730f),
+        "4132" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.500f to 0.390f, 0.625f to 0.220f, 0.375f to 0.220f, 0.875f to 0.730f, 0.500f to 0.730f, 0.700f to 0.900f, 0.300f to 0.900f, 0.125f to 0.730f),
+        "424" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.700f to 0.390f, 0.625f to 0.220f, 0.375f to 0.220f, 0.875f to 0.730f, 0.300f to 0.390f, 0.625f to 0.900f, 0.375f to 0.900f, 0.125f to 0.730f),
+        "4312" to listOf(0.500f to 0.050f, 0.875f to 0.220f, 0.125f to 0.220f, 0.500f to 0.560f, 0.625f to 0.220f, 0.375f to 0.220f, 0.700f to 0.560f, 0.500f to 0.730f, 0.625f to 0.900f, 0.375f to 0.900f, 0.300f to 0.560f),
+        "3241" to listOf(0.500f to 0.050f, 0.625f to 0.390f, 0.375f to 0.390f, 0.300f to 0.220f, 0.500f to 0.220f, 0.700f to 0.220f, 0.625f to 0.730f, 0.375f to 0.730f, 0.500f to 0.900f, 0.875f to 0.730f, 0.125f to 0.730f),
+        "3331" to listOf(0.500f to 0.050f, 0.700f to 0.390f, 0.300f to 0.390f, 0.300f to 0.220f, 0.500f to 0.220f, 0.700f to 0.220f, 0.500f to 0.730f, 0.500f to 0.390f, 0.500f to 0.900f, 0.900f to 0.560f, 0.100f to 0.560f),
+    )
 
     /**
      * Each starter's place on a pitch with the goalkeeper at the bottom (x 0 left to 1 right, y 0 to
