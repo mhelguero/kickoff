@@ -61,7 +61,7 @@ object News {
     val missing: StateFlow<List<Missing>> get() = _missing
 
     /** Bumped when the YouTube search gets better, so games it missed before are searched again. */
-    const val SEARCH_VERSION = 3
+    const val SEARCH_VERSION = 4
 
     /** Reloads every team's news, newest first; a source that fails is left out. */
     suspend fun load(context: android.content.Context, teams: List<Team>) {
@@ -153,6 +153,7 @@ object News {
     private data class Game(
         val key: String, val startMillis: Long, val home: String, val away: String,
         val score: String, val tournament: String, val fotmobId: String?,
+        val leagueSlug: String = "", val broadcasters: List<String> = emptyList(),   // ESPN's, for official highlights
     )
 
     /** The team's games finished since [since], from FotMob and ESPN, each game once. */
@@ -173,7 +174,9 @@ object News {
             .filter { m -> fromFotmob.none { kotlin.math.abs(it.startMillis - m.dateMillis) <= 3 * HOUR } }
             .map { m ->
                 val score = if (m.homeScore != null && m.awayScore != null) "${m.homeScore}–${m.awayScore}" else "vs"
-                Game("espn-${m.id}", m.dateMillis, m.home, m.away, score, m.league, null)
+                // The tracked copy of the game has its broadcasters even when ESPN's results list doesn't.
+                val tv = m.broadcasts.ifEmpty { Store.state.value.matches[m.id]?.broadcasts.orEmpty() }.map { it.name }
+                Game("espn-${m.id}", m.dateMillis, m.home, m.away, score, m.league, null, m.leagueSlug, tv)
             }
         return fromFotmob + fromEspn
     }
@@ -210,11 +213,14 @@ object News {
     private fun youtubeSearch(context: android.content.Context, g: Game, now: Long, women: Boolean = false): FotMob.Highlight? {
         if (!YouTube.enabled) return null
         val saved = Store.state.value.videoSearches[g.key]
-        saved?.url?.let { return FotMob.Highlight(it, saved.image) }
         val current = saved != null && saved.version >= SEARCH_VERSION
+        // A video found before official games needed a broadcaster's channel is looked for again.
+        if (current || !YouTube.isOfficial(g.leagueSlug)) saved?.url?.let { return FotMob.Highlight(it, saved.image) }
         if (now < g.startMillis + 2 * HOUR) return null
         if (current && (now > g.startMillis + SEARCH_DAYS * 24 * HOUR || now - saved!!.checkedAt < 3 * HOUR)) return null
-        val video = runCatching { YouTube.findHighlights(context, g.home, g.away, g.startMillis, women) }
+        val video = runCatching {
+            YouTube.findHighlights(context, g.home, g.away, g.startMillis, women, YouTube.isOfficial(g.leagueSlug), g.broadcasters)
+        }
             .onFailure { Log.w("News", "YouTube ${g.home} vs ${g.away}", it) }
         // A failed request (no key yet, allowance used up) isn't saved, so it's tried again next time.
         synchronized(searchErrors) {
@@ -301,18 +307,25 @@ object News {
     private fun leagueHighlights(context: android.content.Context, l: League, since: Long): List<NewsItem> {
         val now = System.currentTimeMillis()
         // The league's finished games (the app keeps the last two weeks' of a followed league's games).
-        val games = Store.state.value.matches.values
+        val matches = Store.state.value.matches.values
             .filter { it.leagueSlug == l.slug && it.state == "post" && it.completed && it.dateMillis in since..now }
-            .map { m -> FotMob.Fixture(m.id, m.dateMillis, m.home, m.away, "${m.homeScore} - ${m.awayScore}", true) }
-        fun saved(id: String) = Store.state.value.videoSearches["espn-$id"]?.url?.let { FotMob.Highlight(it, Store.state.value.videoSearches["espn-$id"]?.image) }
+        val games = matches.map { m -> FotMob.Fixture(m.id, m.dateMillis, m.home, m.away, "${m.homeScore} - ${m.awayScore}", true) }
+        // Each game's US broadcasters: an official competition's highlights must come from their (or
+        // another broadcaster's or the competition's) YouTube channel.
+        val tv = matches.associate { m -> m.id to m.broadcasts.map { it.name } }
+        val official = YouTube.isOfficial(l.slug)
+        // A video found before official games needed a broadcaster's channel is looked for again.
+        fun saved(id: String) = Store.state.value.videoSearches["espn-$id"]
+            ?.takeIf { it.version >= SEARCH_VERSION || !official }?.url?.let { FotMob.Highlight(it, Store.state.value.videoSearches["espn-$id"]?.image) }
         val known = games.associate { g -> g.id to saved(g.id) }
         // Games still without a video, an hour after they ended: one YouTube search for them all.
         val lacking = games.filter { known[it.id] == null && now > it.startMillis + 2 * HOUR }
-        val lastSearch = Store.state.value.videoSearches[l.key]?.checkedAt ?: 0L
+        val lastSearch = Store.state.value.videoSearches[l.key]?.takeIf { it.version >= SEARCH_VERSION }?.checkedAt ?: 0L
         val searched = if (lacking.isNotEmpty() && now - lastSearch > 3 * HOUR) {
             val found = runCatching {
                 YouTube.leagueHighlights(context, l.name, lacking.associate { it.id to Triple(it.home, it.away, it.startMillis) },
-                    women = l.slug.split('.').any { it == "w" || "women" in it || it in setOf("wchampions", "wwc", "nwsl") })
+                    women = l.slug.split('.').any { it == "w" || "women" in it || it in setOf("wchampions", "wwc", "nwsl") },
+                    official = official, broadcasters = tv)
             }.onFailure { Log.w("News", "YouTube ${l.name}", it) }
             Store.update { s ->
                 val kept = s.videoSearches.filterValues { now - it.checkedAt < 28 * 24 * HOUR }

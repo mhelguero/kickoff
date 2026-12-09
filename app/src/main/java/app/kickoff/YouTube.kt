@@ -29,32 +29,93 @@ object YouTube {
 
     val enabled get() = BuildConfig.YOUTUBE_API_KEY.isNotBlank()
 
-    /** The best highlights video of [home] vs [away] uploaded after [kickoffMillis], or null. */
-    fun findHighlights(context: Context, home: String, away: String, kickoffMillis: Long, women: Boolean = false): Video? {
+    /**
+     * The best highlights video of [home] vs [away] uploaded after [kickoffMillis], or null. For an
+     * [official] competition's game, only a broadcaster's or the competition's own channel will do
+     * (this game's US broadcasters first); otherwise any uploader (Bolivian games' highlights are
+     * often only on fans' channels).
+     */
+    fun findHighlights(
+        context: Context, home: String, away: String, kickoffMillis: Long, women: Boolean = false,
+        official: Boolean = false, broadcasters: List<String> = emptyList(),
+    ): Video? {
         if (!enabled) return null
         // One search for English and Spanish titles ("|" is YouTube's OR): Bolivian and other
         // Latin American highlights are usually "resumen" or "goles".
         val q = Uri.encode("${searchName(home, women)} vs ${searchName(away, women)} highlights|resumen|goles")
         val after = Instant.ofEpochMilli(kickoffMillis).toString()
-        val root = get(context, "https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=10" +
+        // 25 results cost the same as 10, and leave room for the official uploads among fans' clips.
+        val root = get(context, "https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=25" +
             "&order=relevance&q=$q&publishedAfter=$after&key=${BuildConfig.YOUTUBE_API_KEY}")
         val homeWords = words(home, women)
         val awayWords = words(away, women)
-        return (root as? JsonObject)?.get("items").arr.map { it.obj }.firstNotNullOfOrNull { item ->
-            val id = item["id"].obj.str("videoId") ?: return@firstNotNullOfOrNull null
-            val snippet = item["snippet"].obj
-            val title = norm(snippet.str("title").orEmpty())
+        // Both teams named, called highlights (or giving the score), and not a video game or a reaction video.
+        // Fan uploads are often just the score ("Bolivar 3-1 The Strongest").
+        val matching = (root as? JsonObject)?.get("items").arr.map { it.obj }.filter { item ->
+            val title = norm(item["snippet"].obj.str("title").orEmpty())
             val titleWords = Regex("[a-z0-9]+").findAll(title).map { it.value }.toSet()
-            // Both teams named, called highlights (or giving the score), and not a video game or a reaction video.
-            // Any uploader: fan uploads are often just the score ("Bolivar 3-1 The Strongest").
-            val ok = (HIGHLIGHT.containsMatchIn(title) || SCORE.containsMatchIn(title)) && !FAKE.containsMatchIn(title) &&
+            item["id"].obj.str("videoId") != null &&
+                (HIGHLIGHT.containsMatchIn(title) || SCORE.containsMatchIn(title)) && !FAKE.containsMatchIn(title) &&
                 homeWords.any { it in titleWords } && awayWords.any { it in titleWords }
-            if (!ok) return@firstNotNullOfOrNull null
-            val thumbs = snippet["thumbnails"].obj
-            val image = listOf("maxres", "high", "medium", "default").firstNotNullOfOrNull { thumbs[it].obj.str("url") }
-            Video("https://www.youtube.com/watch?v=$id", image)
+        }
+        return pick(matching, official, broadcasters)?.let { video(it) }
+    }
+
+    /**
+     * The video to show among those that are this game's highlights (most relevant first): for an
+     * official game, the first on one of the game's broadcasters' channels, else the first on any
+     * broadcaster's or competition's channel, else none; otherwise simply the first.
+     */
+    private fun pick(items: List<JsonObject>, official: Boolean, broadcasters: List<String>): JsonObject? {
+        if (!official) return items.firstOrNull()
+        fun channel(item: JsonObject) = item["snippet"].obj.str("channelTitle").orEmpty()
+        val own = broadcasters.flatMap { b -> BRANDS.filter { it.matches(b) } }.flatMap { it.channels }
+        return items.firstOrNull { isChannel(channel(it), own) }
+            ?: items.firstOrNull { isChannel(channel(it), BRANDS.flatMap { b -> b.channels } + ORGANIZERS) }
+    }
+
+    private fun video(item: JsonObject): Video {
+        val thumbs = item["snippet"].obj["thumbnails"].obj
+        val image = listOf("maxres", "high", "medium", "default").firstNotNullOfOrNull { thumbs[it].obj.str("url") }
+        return Video("https://www.youtube.com/watch?v=${item["id"].obj.str("videoId")}", image)
+    }
+
+    /**
+     * Broadcasters' YouTube channels, by the names ESPN gives the broadcasters ([keys] anywhere in
+     * the name, [exact] the whole of it): Paramount+ shows the Champions League in the US and posts
+     * its highlights on CBS Sports Golazo, FS1's games are on FOX Soccer, and so on.
+     */
+    private class Brand(val keys: List<String>, val channels: List<String>, val exact: List<String> = emptyList()) {
+        fun matches(broadcaster: String) = norm(broadcaster).trim().let { n -> n in exact || keys.any { it in n } }
+    }
+
+    private val BRANDS = listOf(
+        Brand(listOf("cbs", "paramount", "golazo"), listOf("cbs sports golazo", "cbs sports")),
+        Brand(listOf("espn"), listOf("espn fc", "espn", "espn deportes")),
+        Brand(listOf("fox", "fs1", "fs2"), listOf("fox soccer", "fox sports", "fox deportes")),
+        Brand(listOf("nbc", "peacock", "usa net"), listOf("nbc sports", "peacock")),
+        Brand(listOf("telemundo", "universo"), listOf("telemundo deportes"), exact = listOf("tele")),
+        Brand(listOf("tudn", "univision", "unimas", "vix"), listOf("tudn usa", "tudn", "univision deportes")),
+        Brand(listOf("tnt", "trutv", "tbs", "hbo max"), listOf("tnt sports"), exact = listOf("max")),
+        Brand(listOf("apple tv", "mls season pass"), listOf("major league soccer")),
+        Brand(listOf("dazn"), listOf("dazn football", "dazn")),
+    )
+
+    /** The competitions' own channels, which post official highlights too. */
+    private val ORGANIZERS = listOf("uefa", "fifa", "concacaf", "conmebol", "major league soccer", "nwsl", "liga mx", "laliga", "bundesliga")
+
+    /**
+     * Is [title] one of the [names] channels: the name itself, or with a region or language after it
+     * ("TUDN USA", "ESPN FC Deportes"); not a fan channel named after it ("CBS Sports Golazo Fans").
+     */
+    private fun isChannel(title: String, names: List<String>): Boolean {
+        val t = Regex("[a-z0-9+]+").findAll(norm(title)).joinToString(" ") { it.value }
+        return names.any { name ->
+            t == name || (t.startsWith("$name ") && t.removePrefix("$name ").split(' ').all { it in CHANNEL_SUFFIXES })
         }
     }
+
+    private val CHANNEL_SUFFIXES = setOf("usa", "us", "en", "espanol", "deportes", "europe", "football", "soccer", "oficial", "official", "latam", "mexico")
 
     /**
      * Highlights of several games of one competition with a single search ("UEFA Champions League
@@ -65,6 +126,7 @@ object YouTube {
      */
     fun leagueHighlights(
         context: Context, competition: String, games: Map<String, Triple<String, String, Long>>, women: Boolean = false,
+        official: Boolean = false, broadcasters: Map<String, List<String>> = emptyMap(),
     ): Map<String, Video> {
         if (!enabled || games.isEmpty()) return emptyMap()
         val q = Uri.encode("$competition highlights")
@@ -76,19 +138,16 @@ object YouTube {
             val (home, away, kickoff) = game
             val homeWords = words(home, women)
             val awayWords = words(away, women)
-            items.firstNotNullOfOrNull { item ->
-                val id = item["id"].obj.str("videoId") ?: return@firstNotNullOfOrNull null
+            val matching = items.filter { item ->
                 val snippet = item["snippet"].obj
                 val published = snippet.str("publishedAt")?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: 0L
                 val title = norm(snippet.str("title").orEmpty())
                 val titleWords = Regex("[a-z0-9]+").findAll(title).map { it.value }.toSet()
-                val ok = published > kickoff && (HIGHLIGHT.containsMatchIn(title) || SCORE.containsMatchIn(title)) &&
+                item["id"].obj.str("videoId") != null &&
+                    published > kickoff && (HIGHLIGHT.containsMatchIn(title) || SCORE.containsMatchIn(title)) &&
                     !FAKE.containsMatchIn(title) && homeWords.any { it in titleWords } && awayWords.any { it in titleWords }
-                if (!ok) return@firstNotNullOfOrNull null
-                val thumbs = snippet["thumbnails"].obj
-                val image = listOf("maxres", "high", "medium", "default").firstNotNullOfOrNull { thumbs[it].obj.str("url") }
-                Video("https://www.youtube.com/watch?v=$id", image)
-            }?.let { found[key] = it }
+            }
+            pick(matching, official, broadcasters[key].orEmpty())?.let { found[key] = video(it) }
         }
         return found
     }
@@ -114,6 +173,18 @@ object YouTube {
     private val FAKE = Regex("""\b(efootball|fifa|pes|fc ?2\d|ea sports|simulation|gameplay|prediction|preview|reaction|reacts?|watch ?along|live|en vivo|en directo|previa|pronostico)\b""")
     private val SCORE = Regex("""\b\d{1,2} ?[-x–] ?\d{1,2}\b""")
     private val GENERIC = setOf("club", "football", "futbol", "calcio", "sport", "sports")
+
+    /**
+     * Competitions whose highlights are posted by their broadcasters or organizers: the continental
+     * and world competitions and the big leagues and cups (ESPN codes). Others, such as Bolivia's,
+     * often have them only on fans' channels.
+     */
+    fun isOfficial(slug: String) =
+        // By the competition alone: a US broadcaster (ESPN+ shows many small leagues) doesn't mean
+        // the game's highlights will be on its channel.
+        !slug.startsWith("fifa.friendly") && OFFICIAL.any { slug == it || slug.startsWith("$it.") }
+
+    private val OFFICIAL = listOf("uefa", "fifa", "concacaf", "conmebol", "eng", "esp", "ita", "ger", "fra", "usa", "mex", "por", "ned")
 
     /**
      * Distinctive words of a team name ("Houston Dynamo FC" -> houston, dynamo). A name with none
