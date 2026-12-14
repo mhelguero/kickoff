@@ -81,6 +81,7 @@ object EspnGame {
                     wentOff = wentOff[id] ?: if (r.str("subbedOut") == "true") 0 else null,
                     replaced = cameOn[id]?.second ?: r["subbedInFor"]?.obj?.get("athlete")?.obj?.str("displayName").orEmpty(),
                     yellow = count("YC"), red = count("RC"),
+                    role = role(position.str("abbreviation").orEmpty()),
                 )
             }
             val starterRows = players.filter { it.first.str("starter") == "true" }
@@ -127,6 +128,13 @@ object EspnGame {
             a.startsWith("CF") || a in setOf("F", "LF", "RF", "ST", "S") -> 5.0
             else -> 3.0   // CM, LM, RM, M...
         }
+    }
+
+    /** G, D, M or F from a position ("CD-L" D, "AM" M, "RW" F); "" for a sub ("SUB"). */
+    private fun role(abbr: String): String {
+        if (abbr.isBlank() || abbr.uppercase().startsWith("SUB")) return ""
+        val d = depth(abbr)
+        return when { d == 0.0 -> "G"; d <= 1.5 -> "D"; d < 4.5 -> "M"; else -> "F" }
     }
 
     /** Which side: -1 left, 0 center, 1 right ("LB", "CD-L" left; "RW", "CM-R" right). */

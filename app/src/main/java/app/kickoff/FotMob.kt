@@ -102,6 +102,7 @@ object FotMob {
         val replaced: String = "",  // for subs who came on: who they replaced
         val yellow: Int = 0,        // cards in this game
         val red: Int = 0,
+        val role: String = "",      // G, D, M or F: what they play in this game (for their rating)
     ) {
         /** The player's photo (ESPN's; the app's player ids are ESPN's since FotMob closed its data). */
         val photo get() = "https://a.espncdn.com/i/headshots/soccer/players/full/$id.png"

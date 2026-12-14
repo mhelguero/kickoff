@@ -1343,7 +1343,25 @@ private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> U
         value = withContext(Dispatchers.IO) { runCatching { EspnGame.knockout(slug, m.dateMillis) }.getOrDefault(emptyList()) }
         knockoutLoaded = true
     }
-    val d = details
+    // Kickoff's player ratings (ESPN has none), from each player's stats: live games' are read
+    // again with each update, finished games' once.
+    val ratings by produceState<Map<String, Double>>(emptyMap(), m.id, details, m.state) {
+        val dd = details ?: return@produceState
+        val lu = dd.lineups ?: return@produceState
+        if (m.state == "pre") return@produceState
+        val league = dd.leagueId ?: m.leagueSlug
+        val sides = listOf(lu.home, lu.away).mapIndexedNotNull { i, side ->
+            val teamId = dd.teamIds.getOrNull(i) ?: return@mapIndexedNotNull null
+            teamId to (side.starters + side.bench.filter { it.cameOn != null }).filter { it.id.isNotBlank() }
+        }
+        if (league.isBlank() || sides.isEmpty()) return@produceState
+        value = EspnPlayer.ratings(league, m.id, sides, final = m.state == "post")
+    }
+    val d = details?.let { dd ->
+        fun rate(side: FotMob.Side) = side.copy(starters = side.starters.map { it.copy(rating = ratings[it.id] ?: it.rating) },
+            bench = side.bench.map { it.copy(rating = ratings[it.id] ?: it.rating) })
+        if (ratings.isEmpty()) dd else dd.copy(lineups = dd.lineups?.let { it.copy(home = rate(it.home), away = rate(it.away)) })
+    }
     if (d == null) {
         Hint(if (failed) "Couldn't load this game's details from ESPN." else "Loading…")
         return
@@ -1375,6 +1393,8 @@ private fun LineupSection(m: Match, standings: Boolean, onOpenGame: (Match) -> U
     if (l.announced || predicted) {
         Text(if (predicted) "Predicted lineups" else "Lineups", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         if (predicted) Text("FotMob's prediction. The official lineups come about an hour before kickoff, with an alert.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        if (m.state != "pre") Text("Ratings are Kickoff's, worked out from each player's ESPN stats (ESPN has none of its own).",
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         // The game's best rating (both teams, subs too) is the one shown in blue.
         val best = listOf(l.home, l.away).flatMap { it.starters + it.bench }.mapNotNull { it.rating }.maxOrNull()
@@ -1462,17 +1482,16 @@ private fun GoalsCard(goals: List<FotMob.Goal>) {
 @OptIn(ExperimentalLayoutApi::class)
 private fun Pitch(starters: List<FotMob.Player>, team: String, best: Double?, tally: Tally, onPlayer: (FotMob.Player) -> Unit) {
     val lines = Color.White.copy(alpha = 0.35f)
-    // A player with two or more icons (goals, assists, cards) may need a second row of them under the
-    // rating (icons stay full size and wrap rather than shrink), so the pitch makes room for it.
-    val extraRow = if (starters.any { tally.icons(it) >= 2 }) 16.dp else 0.dp
-    val top = 26.dp                // room for the front line's photos
-    val bottom = 78.dp + extraRow  // room for the goalkeeper's name and rating under its photo
-    // Each line of the formation (same height on the pitch), from the goalkeeper up. The pitch is
-    // tall enough for a photo, a two-line name and a rating per line, so lines never overlap.
+    // A row of icons (goals, assists, cards) under a name needs room, only when someone has one.
+    val extraRow = if (starters.any { tally.icons(it) > 0 }) 16.dp else 0.dp
+    val top = 22.dp                // room for the front line's photos
+    val bottom = 40.dp + extraRow  // room for the goalkeeper's name (and icons) under its photo
+    // Each line of the formation (same height on the pitch), from the goalkeeper up: room for a
+    // photo (its rating on its corner) and a one-line name per line, so lines never overlap.
     val lineOf = starters.associateWith { Math.round(it.y!! * 20) }
     val lineCount = lineOf.values.distinct().size
     BoxWithConstraints(
-        Modifier.fillMaxWidth().height(top + bottom + (96.dp + extraRow) * (lineCount - 1).coerceAtLeast(1))
+        Modifier.fillMaxWidth().height(top + bottom + (62.dp + extraRow) * (lineCount - 1).coerceAtLeast(1))
             .clip(RoundedCornerShape(10.dp)).background(Color(0xFF2E7D32)),
     ) {
         Canvas(Modifier.matchParentSize()) {
@@ -1503,16 +1522,17 @@ private fun Pitch(starters: List<FotMob.Player>, team: String, best: Double?, ta
                     .clickable(enabled = p.id.isNotBlank()) { onPlayer(p) },
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                PlayerPhoto(p, team)
+                // The rating on the photo's top corner, like the subbed-off tag on the other.
+                Box {
+                    PlayerPhoto(p, team)
+                    p.rating?.let {
+                        RatingBadge(it, best, Modifier.align(Alignment.TopEnd).offset(x = 14.dp, y = (-4).dp), small = true)
+                    }
+                }
                 Text(p.short, color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                // Icons that don't fit beside the rating go on the next row, at full size.
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    p.rating?.let { RatingBadge(it, best, Modifier.align(Alignment.CenterVertically)) }
-                    GoalIcons(p, tally, Color.White, Modifier.align(Alignment.CenterVertically))
+                    textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (tally.icons(p) > 0) Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    GoalIcons(p, tally, Color.White)
                 }
             }
         }
@@ -1813,7 +1833,7 @@ private fun PlayerPhoto(p: FotMob.Player, team: String, first: Boolean = true) {
 
 /** A FotMob rating: blue for the game's best ([best]), green for good, orange and red for poor. */
 @Composable
-private fun RatingBadge(rating: Double, best: Double?, modifier: Modifier = Modifier, big: Boolean = false) {
+private fun RatingBadge(rating: Double, best: Double?, modifier: Modifier = Modifier, big: Boolean = false, small: Boolean = false) {
     val color = when {
         best != null && rating >= best -> Color(0xFF1E88E5)
         rating >= 7.0 -> Color(0xFF2E9E4F)
@@ -1824,8 +1844,13 @@ private fun RatingBadge(rating: Double, best: Double?, modifier: Modifier = Modi
         "%.1f".format(rating),
         color = Color.White,
         fontWeight = FontWeight.Bold,
-        style = if (big) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelMedium,
-        modifier = modifier.background(color, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+        style = when {
+            big -> MaterialTheme.typography.titleMedium
+            small -> TextStyle(fontSize = 10.sp, lineHeight = 11.sp, platformStyle = PlatformTextStyle(includeFontPadding = false))
+            else -> MaterialTheme.typography.labelMedium
+        },
+        modifier = modifier.background(color, RoundedCornerShape(if (small) 4.dp else 6.dp))
+            .padding(horizontal = if (small) 4.dp else 6.dp, vertical = if (small) 1.dp else 2.dp),
     )
 }
 

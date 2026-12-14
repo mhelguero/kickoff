@@ -154,6 +154,75 @@ object EspnPlayer {
         return FotMob.PlayerStats("", groups)
     }
 
+    // ---- ratings ----
+
+    private class Rated(val at: Long, val ratings: Map<String, Double>, val final: Boolean)
+    private val rated = mutableMapOf<String, Rated>()
+
+    /**
+     * Kickoff's own player ratings for a game (ESPN gives none), 3.0 to 10.0, worked out from each
+     * player's stats in it: [sides] are each team's ESPN id and its players who played (with what
+     * they play, [FotMob.Player.role]). Kept for the app's run once the game is [final], else for
+     * 2 minutes (live).
+     */
+    suspend fun ratings(league: String, eventId: String, sides: List<Pair<String, List<FotMob.Player>>>, final: Boolean): Map<String, Double> {
+        synchronized(rated) { rated[eventId] }?.let { if (it.final || System.currentTimeMillis() - it.at < 120_000) return it.ratings }
+        val gate = Semaphore(8)
+        val found = coroutineScope {
+            sides.flatMap { (teamId, players) -> players.map { teamId to it } }.map { (teamId, p) ->
+                async(Dispatchers.IO) {
+                    gate.withPermit {
+                        runCatching {
+                            val c = categories("$CORE/leagues/$league/events/$eventId/competitions/$eventId/competitors/$teamId/roster/${p.id}/statistics/0")
+                            rating(c, p.role)?.let { p.id to it }
+                        }.getOrNull()
+                    }
+                }
+            }.awaitAll().filterNotNull().toMap()
+        }
+        synchronized(rated) { rated[eventId] = Rated(System.currentTimeMillis(), found, final && found.isNotEmpty()) }
+        return found
+    }
+
+    /**
+     * A rating from one game's stats, starting from 6.0: goals, assists, chances made, shots on
+     * target, dribbles, good passes, tackles, interceptions, blocks, recoveries and duels won raise
+     * it; misses, lost duels and possession, fouls, cards, own goals and goals let in lower it. A
+     * goalkeeper's saves and clean sheet count most; a defender's clean sheet counts too. Null for a
+     * player on for under 10 minutes.
+     */
+    fun rating(c: Map<String, Map<String, String>>, role: String): Double? {
+        fun n(cat: String, key: String) = c[cat]?.get(key)?.toDoubleOrNull() ?: 0.0
+        val minutes = n("general", "minutes")
+        if (n("general", "appearances") <= 0.0 || minutes < 10) return null
+        val conceded = n("goalKeeping", "goalsConceded")
+        // ESPN gives every player who played the goals let in while they were on; none, no clean sheet.
+        val cleanSheet = c["goalKeeping"]?.containsKey("goalsConceded") == true && conceded == 0.0 && minutes >= 60
+        var r = 6.0
+        r += 1.0 * n("offensive", "totalGoals") + 0.7 * n("offensive", "goalAssists")
+        r += 0.12 * n("offensive", "shotsOnTarget") - 0.25 * n("offensive", "bigChanceMissed")
+        r += 0.3 * n("offensive", "bigChanceCreated") + 0.1 * n("offensive", "shotAssists")
+        r += 0.1 * n("general", "wonContest") - 0.03 * (n("general", "totalContest") - n("general", "wonContest"))
+        r += 0.004 * n("offensive", "accuratePasses") - 0.015 * n("offensive", "inaccuratePasses")
+        r += 0.03 * n("offensive", "successfulFinalThirdPasses") + 0.03 * n("offensive", "progressiveCarries")
+        r += 0.02 * n("offensive", "touchesInOppBox") + 0.04 * n("offensive", "accurateCrosses") + 0.02 * n("offensive", "accurateLongBalls")
+        r += 0.08 * n("defensive", "effectiveTackles") + 0.08 * n("defensive", "interceptions") + 0.03 * n("defensive", "totalClearance")
+        r += 0.1 * n("defensive", "blockedShots") + 0.025 * n("defensive", "ballRecovery")
+        r += 0.04 * n("general", "duelsWon") - 0.035 * n("general", "duelsLost")
+        r -= 0.03 * n("general", "turnover") + 0.04 * n("general", "foulsCommitted") - 0.03 * n("general", "foulsSuffered")
+        r -= 0.3 * n("general", "yellowCards") + 1.5 * n("general", "redCards") + 1.0 * n("general", "ownGoals")
+        r -= 0.6 * n("offensive", "penaltyKicksMissed") + 0.04 * n("offensive", "offsides")
+        when (role) {
+            "G" -> r += 0.3 * n("goalKeeping", "saves") - 0.3 * conceded + (if (cleanSheet) 0.7 else 0.0) +
+                0.4 * n("goalKeeping", "goalsPrevented").coerceIn(-1.5, 1.5) + 0.1 * n("goalKeeping", "goodHighClaim") +
+                0.05 * n("goalKeeping", "punches")
+            "D" -> r += (if (cleanSheet) 0.4 else 0.0) - 0.12 * conceded
+            "M" -> r += if (cleanSheet) 0.15 else 0.0
+        }
+        r += 0.1 * n("general", "goalDifference").coerceIn(-3.0, 3.0)
+        return Math.round(r.coerceIn(3.0, 10.0) * 10) / 10.0
+    }
+
     // ---- helpers ----
 
     /** "0", "0.00", "0/0", "0/5 (0%)": nothing to show. */
