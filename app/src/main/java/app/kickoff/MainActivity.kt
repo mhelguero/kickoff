@@ -923,7 +923,7 @@ private fun LeagueGamesCard(
 }
 
 @Composable
-private fun GameCard(m: Match, teams: List<Team>, muted: Boolean? = null, crests: Boolean = false, onClick: () -> Unit) = DefaultFontSize {
+private fun GameCard(m: Match, teams: List<Team>, muted: Boolean? = null, onClick: () -> Unit) = DefaultFontSize {
     val live = m.state == "in"
     val background = teamColor(m, teams)
     val content = contentOn(background)
@@ -937,8 +937,6 @@ private fun GameCard(m: Match, teams: List<Team>, muted: Boolean? = null, crests
     ) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // The followed team's crest (the one whose color the card has), then the competition.
-                teams.firstOrNull { it.id in m.teamIds }?.let { TeamCrest(it.id, background, size = 32.dp, gap = 10.dp) }
                 Text(m.league, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f))
                 // Just the minute ("63'") or "HT": the Live section already says it's live.
@@ -963,7 +961,7 @@ private fun GameCard(m: Match, teams: List<Team>, muted: Boolean? = null, crests
                 }
             }
             Spacer(Modifier.height(4.dp))
-            TeamsLine(m, crests)
+            TeamsLine(m, background)
             // Where to watch only matters before and during the game.
             if (m.state != "post") {
                 Spacer(Modifier.height(4.dp))
@@ -1174,14 +1172,22 @@ private fun TeamCrest(teamId: String, background: Color?, size: Dp = 48.dp, gap:
 
 /** A team's crest at name size, in a fixed space (so names line up while crests load, or if one is missing). */
 @Composable
-private fun SmallCrest(teamId: String, modifier: Modifier = Modifier, size: Dp = 18.dp) {
+private fun SmallCrest(teamId: String, modifier: Modifier = Modifier, size: Dp = 18.dp, background: Color? = null) {
     val context = LocalContext.current
     val url = "https://a.espncdn.com/i/teamlogos/soccer/500/$teamId.png"
-    val crest by produceState<ImageBitmap?>(null, url) {
-        if (teamId.isNotBlank()) value = withContext(Dispatchers.IO) { Logos.load(context, url) }
+    val crest by produceState<Pair<ImageBitmap, Float>?>(null, url) {
+        if (teamId.isNotBlank()) value = withContext(Dispatchers.IO) { Logos.load(context, url)?.let { it to Logos.tone(url, it) } }
     }
+    val cardTone = (background ?: CardDefaults.cardColors().containerColor).luminance()
     Box(modifier.size(size)) {
-        crest?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+        crest?.let { (image, tone) ->
+            // As in TeamCrest: a dark crest lost on a dark card gets a white circle behind it.
+            val contrast = (maxOf(tone, cardTone) + 0.05f) / (minOf(tone, cardTone) + 0.05f)
+            val hidden = tone < 0.2f && contrast < 1.6f
+            Image(image, contentDescription = null, contentScale = ContentScale.Fit,
+                modifier = if (hidden) Modifier.fillMaxSize().background(Color.White, CircleShape).padding(size / 8)
+                else Modifier.fillMaxSize())
+        }
     }
 }
 
@@ -1206,17 +1212,17 @@ private fun teamColor(m: Match, teams: List<Team>): Color? = colorOf(teams.first
  * team on the right, each name wrapping on its own side.
  */
 @Composable
-private fun TeamsLine(m: Match, crests: Boolean = false) {
+private fun TeamsLine(m: Match, background: Color?) {
     val style = MaterialTheme.typography.titleLarge
     val middle = if (m.state != "pre" && m.homeScore != null) "${m.homeScore} – ${m.awayScore}" else "vs"
     Row(verticalAlignment = Alignment.CenterVertically) {
-        // On a league's page, each team's crest beside its name.
-        if (crests) SmallCrest(m.homeId, Modifier.padding(end = 8.dp), size = 28.dp)
+        // Each team's crest beside its name.
+        SmallCrest(m.homeId, Modifier.padding(end = 8.dp), size = 28.dp, background = background)
         TeamName(m.home, style, TextAlign.Start, Modifier.weight(1f))
         Text(middle, style = style, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
             modifier = Modifier.padding(horizontal = 6.dp).widthIn(min = 44.dp))
         TeamName(m.away, style, TextAlign.End, Modifier.weight(1f))
-        if (crests) SmallCrest(m.awayId, Modifier.padding(start = 8.dp), size = 28.dp)
+        SmallCrest(m.awayId, Modifier.padding(start = 8.dp), size = 28.dp, background = background)
     }
 }
 
